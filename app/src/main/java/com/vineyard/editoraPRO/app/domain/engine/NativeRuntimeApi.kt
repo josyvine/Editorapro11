@@ -7,6 +7,27 @@ import com.vineyard.editoraPRO.app.data.model.PcmAudioBuffer
 import com.vineyard.editoraPRO.app.domain.vision.MaskResult
 import com.vineyard.editoraPRO.app.domain.vision.SamPromptOptions
 
+enum class ScriptAudioOrigin {
+    NONE,
+    MUTED,
+    TIMELINE_MIX,
+    TRIMMED_REF,
+    TRIMMED_CUSTOM,
+    CLIP_OR_SYNTH
+}
+
+data class AudioTimelineSegment(
+    val sourceTag: String,
+    val inSec: Float = 0f,
+    val outSec: Float = -1f,
+    val atSec: Float = 0f,
+    val gain: Float = 1f,
+    val fadeInSec: Float = 0f,
+    val fadeOutSec: Float = 0f,
+    val speed: Float = 1f,
+    val buffer: PcmAudioBuffer? = null
+)
+
 /**
  * Raw host primitives contract exposed to the QuickJS JavaScript runtime.
  * All media, canvas, shader, vision, and audio methods are 100% dynamic and resolve on the fly.
@@ -44,4 +65,8 @@ interface NativeRuntimeApi {
 
     fun sliceAudio(buffer: PcmAudioBuffer, startSec: Float, endSec: Float): PcmAudioBuffer
     fun setAudioBuffer(buffer: PcmAudioBuffer?)
+
+    // ---- Dynamic Duration & Multi-Source Audio Timeline APIs ----
+    fun setDuration(durationSec: Float)
+    suspend fun setAudioTimeline(segments: List<AudioTimelineSegment>)
 }
