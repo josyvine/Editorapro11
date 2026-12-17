@@ -89,6 +89,95 @@ object JsRuntimeBootstrap {
             return new Int8Array(0);
           }
 
+          function _extractInterleavedBytes(buf) {
+            if (!buf) return null;
+            if (buf._rawInterleaved && buf._rawInterleaved.length > 0) {
+              return {
+                bytes: _toInt8(buf._rawInterleaved),
+                sampleRate: (Number(buf.sampleRate) || 44100) | 0,
+                channels: Math.max(1, Number(buf.numberOfChannels) || 1) | 0
+              };
+            }
+            if (buf._channels && buf._channels.length > 0) {
+              const chCount = buf._channels.length;
+              if (chCount === 1) {
+                return {
+                  bytes: _toInt8(buf._channels[0]),
+                  sampleRate: (Number(buf.sampleRate) || 44100) | 0,
+                  channels: 1
+                };
+              }
+              const frames = buf._channels[0].length | 0;
+              const interleaved = new Float32Array(frames * chCount);
+              for (let i = 0; i < frames; i++) {
+                for (let c = 0; c < chCount; c++) {
+                  interleaved[i * chCount + c] = buf._channels[c][i] || 0;
+                }
+              }
+              return {
+                bytes: _toInt8(interleaved),
+                sampleRate: (Number(buf.sampleRate) || 44100) | 0,
+                channels: chCount
+              };
+            }
+            if (typeof buf.getChannelData === "function") {
+              const chCount = Math.max(1, Number(buf.numberOfChannels) || 1) | 0;
+              const c0 = buf.getChannelData(0);
+              if (!c0 || c0.length <= 0) return null;
+              if (chCount === 1) {
+                return {
+                  bytes: _toInt8(c0),
+                  sampleRate: (Number(buf.sampleRate) || 44100) | 0,
+                  channels: 1
+                };
+              }
+              const channelsArr = [];
+              for (let c = 0; c < chCount; c++) {
+                channelsArr.push(buf.getChannelData(c) || c0);
+              }
+              const frames = c0.length | 0;
+              const interleaved = new Float32Array(frames * chCount);
+              for (let i = 0; i < frames; i++) {
+                for (let c = 0; c < chCount; c++) {
+                  interleaved[i * chCount + c] = channelsArr[c][i] || 0;
+                }
+              }
+              return {
+                bytes: _toInt8(interleaved),
+                sampleRate: (Number(buf.sampleRate) || 44100) | 0,
+                channels: chCount
+              };
+            }
+            return null;
+          }
+
+          function _resolveAudioSourceTag(src) {
+            if (src === null || src === undefined) return "";
+            if (typeof src === "string") {
+              const low = src.trim().toLowerCase();
+              if (low === "ref" || low === "reference") return "ref";
+              if (low === "custom" || low === "music") return "custom";
+              if (low.startsWith("clip:")) return low;
+              if (low.startsWith("__clip_")) return "clip:" + low.slice(7);
+              const numVal = Number(low);
+              if (low !== "" && Number.isFinite(numVal)) return "clip:" + Math.floor(numVal);
+              return low;
+            }
+            if (typeof src === "number" && Number.isFinite(src)) {
+              return "clip:" + Math.floor(src);
+            }
+            if (typeof src === "object") {
+              if (src.__directSourceTag) return String(src.__directSourceTag);
+              if (src.__audioSourceTag) return String(src.__audioSourceTag);
+              if (typeof src.__audioClipIdx === "number") return "clip:" + Math.floor(src.__audioClipIdx);
+              if (typeof src.clipIndex === "number") return "clip:" + Math.floor(src.clipIndex);
+              if (src.__handle && String(src.__handle).startsWith("__clip_")) {
+                return "clip:" + String(src.__handle).slice(7);
+              }
+            }
+            return "";
+          }
+
           function _makeGradient(id) {
             return {
               __gradId: id,
@@ -366,8 +455,105 @@ object JsRuntimeBootstrap {
 
           globalThis.__makeCtx = _makeCtx;
           globalThis.__wrapCanvas = _wrapCanvasHandle;
+          globalThis.__pendingAudioPromises = [];
 
           globalThis.runtime = {
+            get refInfo() {
+              if (globalThis.__refInfo && typeof globalThis.__refInfo === "object") {
+                return globalThis.__refInfo;
+              }
+              return {
+                loaded: false,
+                hasAudio: false,
+                duration: 0,
+                audioDuration: 0,
+                width: 0,
+                height: 0,
+                beats: [],
+                sceneCuts: []
+              };
+            },
+            get customAudioInfo() {
+              if (globalThis.__customAudioInfo && typeof globalThis.__customAudioInfo === "object") {
+                return globalThis.__customAudioInfo;
+              }
+              return {
+                loaded: false,
+                name: "",
+                duration: 0,
+                beats: []
+              };
+            },
+            setDuration: function(durationSec) {
+              const d = Number(durationSec);
+              if (Number.isFinite(d) && d > 0.1) {
+                __host.setDuration(d);
+              }
+            },
+            setAudioTimeline: async function(segments) {
+              const list = Array.isArray(segments) ? segments : [];
+              const normalized = [];
+              for (let i = 0; i < list.length; i++) {
+                const seg = list[i];
+                if (!seg || typeof seg !== "object") continue;
+                const rawSource = seg.source !== undefined ? seg.source : (seg.clip !== undefined ? seg.clip : seg.src);
+                let sourceTag = _resolveAudioSourceTag(rawSource);
+                let rawIn = seg.inSec !== undefined ? seg.inSec : (seg.startSec !== undefined ? seg.startSec : (seg.srcStartSec !== undefined ? seg.srcStartSec : (seg.fromSec !== undefined ? seg.fromSec : 0)));
+                let rawOut = seg.outSec !== undefined ? seg.outSec : (seg.endSec !== undefined ? seg.endSec : (seg.srcEndSec !== undefined ? seg.srcEndSec : (seg.toSec !== undefined ? seg.toSec : -1)));
+                const inSec = Number.isFinite(Number(rawIn)) ? Math.max(0, Number(rawIn)) : 0;
+                let outSec = (rawOut !== undefined && rawOut !== null && Number.isFinite(Number(rawOut))) ? Number(rawOut) : -1;
+                if (outSec < 0 && seg.duration !== undefined && Number.isFinite(Number(seg.duration)) && Number(seg.duration) > 0) {
+                  outSec = inSec + Number(seg.duration);
+                }
+                const rawAt = seg.atSec !== undefined ? seg.atSec : (seg.timelineStartSec !== undefined ? seg.timelineStartSec : (seg.offsetSec !== undefined ? seg.offsetSec : (seg.startTime !== undefined ? seg.startTime : 0)));
+                const atSec = Number.isFinite(Number(rawAt)) ? Math.max(0, Number(rawAt)) : 0;
+                const rawGain = seg.gain !== undefined ? seg.gain : (seg.volume !== undefined ? seg.volume : 1);
+                const gain = Number.isFinite(Number(rawGain)) ? Math.max(0, Math.min(4, Number(rawGain))) : 1;
+                const rawFadeIn = seg.fadeInSec !== undefined ? seg.fadeInSec : (seg.fadeIn !== undefined ? seg.fadeIn : 0);
+                const fadeInSec = Number.isFinite(Number(rawFadeIn)) ? Math.max(0, Number(rawFadeIn)) : 0;
+                const rawFadeOut = seg.fadeOutSec !== undefined ? seg.fadeOutSec : (seg.fadeOut !== undefined ? seg.fadeOut : 0);
+                const fadeOutSec = Number.isFinite(Number(rawFadeOut)) ? Math.max(0, Number(rawFadeOut)) : 0;
+                const rawSpeed = seg.speed !== undefined ? seg.speed : (seg.rate !== undefined ? seg.rate : (seg.playbackRate !== undefined ? seg.playbackRate : 1));
+                const speed = (Number.isFinite(Number(rawSpeed)) && Number(rawSpeed) > 0) ? Math.max(0.25, Math.min(4, Number(rawSpeed))) : 1;
+
+                let payload = {
+                  sourceTag: sourceTag,
+                  inSec: inSec,
+                  outSec: outSec,
+                  atSec: atSec,
+                  gain: gain,
+                  fadeInSec: fadeInSec,
+                  fadeOutSec: fadeOutSec,
+                  speed: speed
+                };
+
+                if (rawSource && typeof rawSource === "object" && !rawSource.__directSourceTag) {
+                  const isClipObj = (typeof rawSource.clipIndex === "number") || (rawSource.__handle && String(rawSource.__handle).startsWith("__clip_"));
+                  if (!isClipObj) {
+                    const extracted = _extractInterleavedBytes(rawSource);
+                    if (extracted && extracted.bytes.length > 0) {
+                      payload.sourceTag = "buffer";
+                      payload.bytes = extracted.bytes;
+                      payload.sampleRate = extracted.sampleRate;
+                      payload.channels = extracted.channels;
+                    }
+                  }
+                }
+
+                if (payload.sourceTag) {
+                  normalized.push(payload);
+                }
+              }
+
+              const p = __hostAsync.setAudioTimeline(normalized);
+              globalThis.__pendingAudioPromises.push(p);
+              try {
+                await p;
+              } finally {
+                const idx = globalThis.__pendingAudioPromises.indexOf(p);
+                if (idx >= 0) globalThis.__pendingAudioPromises.splice(idx, 1);
+              }
+            },
             getCanvas: function(key, w, h) {
               const handle = __host.getCanvas(String(key || "offscreen"), Math.max(2, w | 0), Math.max(2, h | 0));
               return _wrapCanvasHandle(handle);
@@ -561,15 +747,12 @@ object JsRuntimeBootstrap {
                 );
                 return;
               }
-              if (buf._rawInterleaved && buf._rawInterleaved.length > 0) {
-                const u8 = _toInt8(buf._rawInterleaved);
-                __host.setAudioSamples(u8, buf.sampleRate | 0, buf.numberOfChannels | 0);
-                return;
-              }
-              if (buf._channels && buf._channels.length > 0) {
-                const ch0 = buf._channels[0];
-                const u8 = _toInt8(ch0);
-                __host.setAudioSamples(u8, buf.sampleRate | 0, 1);
+              const extracted = _extractInterleavedBytes(buf);
+              if (extracted && extracted.bytes.length > 0) {
+                const originTag = buf.__audioSourceTag
+                  ? String(buf.__audioSourceTag)
+                  : (typeof buf.__audioClipIdx === "number" ? ("clip:" + (buf.__audioClipIdx | 0)) : "");
+                __host.setAudioSamples(extracted.bytes, extracted.sampleRate, extracted.channels, originTag);
                 return;
               }
               if (typeof buf.__audioClipIdx === "number") {
@@ -582,8 +765,11 @@ object JsRuntimeBootstrap {
           // Full procedural Web Audio shim supporting parameters, ramps, oscillators & buffer sources
           globalThis.OfflineAudioContext = function(channels, length, sampleRate) {
             const sr = sampleRate || 44100;
+            const chCount = Math.max(1, Math.min(2, (channels | 0) || 1));
             const len = Math.max(1, length | 0);
-            const bufData = [new Float32Array(len)];
+            const bufData = chCount === 2
+              ? [new Float32Array(len), new Float32Array(len)]
+              : [new Float32Array(len)];
             const scheduledOscs = [];
             const scheduledSources = [];
 
@@ -634,27 +820,38 @@ object JsRuntimeBootstrap {
               sampleRate: sr,
               destination: { _isDest: true },
               createBuffer: function(ch, l, s) {
-                const arr = new Float32Array(Math.max(1, l | 0));
+                const cNum = Math.max(1, Math.min(2, (ch | 0) || 1));
+                const bLen = Math.max(1, l | 0);
+                const bSr = s || sr;
+                const chArrs = cNum === 2
+                  ? [new Float32Array(bLen), new Float32Array(bLen)]
+                  : [new Float32Array(bLen)];
                 return {
-                  sampleRate: s || sr,
-                  length: arr.length,
-                  duration: arr.length / (s || sr),
-                  numberOfChannels: ch || 1,
-                  _channels: [arr],
-                  _rawInterleaved: arr,
-                  getChannelData: () => arr,
+                  sampleRate: bSr,
+                  length: bLen,
+                  duration: bLen / bSr,
+                  numberOfChannels: cNum,
+                  _channels: chArrs,
+                  _rawInterleaved: cNum === 1 ? chArrs[0] : null,
+                  getChannelData: (c) => chArrs[(c | 0) < cNum ? (c | 0) : 0],
                   slice: function(startSec, endSec) {
                     const sT = Math.max(0, Number(startSec) || 0);
-                    const dur = arr.length / (s || sr);
+                    const dur = bLen / bSr;
                     const eT = Math.max(sT, endSec !== undefined ? Number(endSec) : dur);
-                    const sIdx = Math.min(arr.length, Math.floor(sT * (s || sr)));
-                    const eIdx = Math.min(arr.length, Math.ceil(eT * (s || sr)));
-                    const sub = arr.slice(sIdx, eIdx);
+                    const sIdx = Math.min(bLen, Math.floor(sT * bSr));
+                    const eIdx = Math.min(bLen, Math.ceil(eT * bSr));
+                    const subLen = Math.max(0, eIdx - sIdx);
+                    const subInterleaved = new Float32Array(subLen * cNum);
+                    for (let i = 0; i < subLen; i++) {
+                      for (let c = 0; c < cNum; c++) {
+                        subInterleaved[i * cNum + c] = chArrs[c][sIdx + i] || 0;
+                      }
+                    }
                     return _makeAudioBuffer({
-                      sampleRate: s || sr,
-                      channels: 1,
-                      duration: sub.length / (s || sr),
-                      bytes: sub.buffer
+                      sampleRate: bSr,
+                      channels: cNum,
+                      duration: subLen / bSr,
+                      bytes: subInterleaved.buffer
                     });
                   }
                 };
@@ -713,7 +910,8 @@ object JsRuntimeBootstrap {
                 return bs;
               },
               startRendering: async function() {
-                const out = bufData[0];
+                const out0 = bufData[0];
+                const out1 = chCount === 2 ? bufData[1] : null;
 
                 function resolveNodeGain(node, timeSec) {
                   let factor = 1.0;
@@ -752,30 +950,47 @@ object JsRuntimeBootstrap {
                     const env = Math.min(1, (i - s0) / Math.max(1, sr * 0.008)) *
                                 Math.min(1, (s1 - i) / Math.max(1, sr * 0.015));
                     const gainVal = resolveNodeGain(osc, curT);
-                    out[i] = Math.max(-1, Math.min(1, out[i] + w * gainVal * 0.22 * env));
+                    const sample = w * gainVal * 0.22 * env;
+                    out0[i] = Math.max(-1, Math.min(1, out0[i] + sample));
+                    if (out1) out1[i] = Math.max(-1, Math.min(1, out1[i] + sample));
                   }
                 }
 
-                // Render buffer sources with automatic sample-rate adaptation
+                // Render buffer sources with automatic sample-rate and channel adaptation
                 for (const bs of scheduledSources) {
                   if (!bs.buffer || !bs.buffer.getChannelData) continue;
-                  const srcData = bs.buffer.getChannelData(0);
+                  const srcCh0 = bs.buffer.getChannelData(0);
+                  const srcCh1 = (bs.buffer.numberOfChannels > 1) ? bs.buffer.getChannelData(1) : srcCh0;
                   const srcSr = bs.buffer.sampleRate || sr;
                   const srRatio = srcSr / sr;
                   const s0 = Math.max(0, Math.floor(bs._t0 * sr));
                   const offSamples = Math.max(0, Math.floor(bs._offset * srcSr));
                   const maxOutSamples = bs._duration > 0
                     ? Math.floor(bs._duration * sr)
-                    : Math.floor((srcData.length - offSamples) / Math.max(0.0001, srRatio));
+                    : Math.floor((srcCh0.length - offSamples) / Math.max(0.0001, srRatio));
                   const s1 = Math.min(len, s0 + Math.max(0, maxOutSamples));
 
                   for (let i = s0; i < s1; i++) {
                     const curT = i / sr;
                     const srcIdx = Math.floor(offSamples + (i - s0) * srRatio);
-                    if (srcIdx >= 0 && srcIdx < srcData.length) {
+                    if (srcIdx >= 0 && srcIdx < srcCh0.length) {
                       const gainVal = resolveNodeGain(bs, curT);
-                      out[i] = Math.max(-1, Math.min(1, out[i] + srcData[srcIdx] * gainVal));
+                      out0[i] = Math.max(-1, Math.min(1, out0[i] + srcCh0[srcIdx] * gainVal));
+                      if (out1) {
+                        out1[i] = Math.max(-1, Math.min(1, out1[i] + (srcCh1[srcIdx] || 0) * gainVal));
+                      }
                     }
+                  }
+                }
+
+                let interleavedOut = null;
+                if (chCount === 1) {
+                  interleavedOut = out0;
+                } else {
+                  interleavedOut = new Float32Array(len * 2);
+                  for (let i = 0; i < len; i++) {
+                    interleavedOut[i * 2] = out0[i];
+                    interleavedOut[i * 2 + 1] = out1[i];
                   }
                 }
 
@@ -783,10 +998,10 @@ object JsRuntimeBootstrap {
                   sampleRate: sr,
                   length: len,
                   duration: len / sr,
-                  numberOfChannels: 1,
+                  numberOfChannels: chCount,
                   _channels: bufData,
-                  _rawInterleaved: bufData[0],
-                  getChannelData: () => bufData[0]
+                  _rawInterleaved: interleavedOut,
+                  getChannelData: (c) => bufData[(c | 0) < chCount ? (c | 0) : 0]
                 };
               }
             };
