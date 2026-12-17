@@ -49,6 +49,7 @@ import com.vineyard.editoraPRO.app.data.model.TrackingExportFormatter
 import com.vineyard.editoraPRO.app.data.model.UsageStage
 import com.vineyard.editoraPRO.app.data.remote.ModelPricingCatalog
 import com.vineyard.editoraPRO.app.domain.engine.ExternalStudioScriptHelper
+import com.vineyard.editoraPRO.app.domain.engine.ScriptAudioOrigin
 import com.vineyard.editoraPRO.app.domain.export.BackgroundOptimizationHelper
 import com.vineyard.editoraPRO.app.domain.export.BackgroundTaskKind
 import com.vineyard.editoraPRO.app.domain.export.PreviewProxyRenderer
@@ -92,6 +93,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.ZipInputStream
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -1320,8 +1322,22 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     refAudioBuffer = pcm
                     val beats = BeatDetector.detectAudioBeats(pcm)
                     _uiState.update { it.copy(refBeats = beats) }
+                    services.quickJsRunner.setReferenceTelemetry(
+                        durationSec = meta.durationSec,
+                        width = meta.width,
+                        height = meta.height,
+                        beatsSec = beats,
+                        sceneCutsSec = _uiState.value.refSceneCuts
+                    )
                     appendLog("Decoded audio (${"%.2f".format(pcm.durationSec)}s, ${pcm.sampleRate}Hz). Detected ${beats.size} audio beat peaks.")
                 } else {
+                    services.quickJsRunner.setReferenceTelemetry(
+                        durationSec = meta.durationSec,
+                        width = meta.width,
+                        height = meta.height,
+                        beatsSec = emptyList(),
+                        sceneCutsSec = _uiState.value.refSceneCuts
+                    )
                     appendLog("Reference audio decode skipped or silent track.")
                 }
             } catch (ce: CancellationException) {
@@ -1364,6 +1380,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
         refAudioBuffer = null
         services.quickJsRunner.setReferenceAudioSource(null, null)
+        services.quickJsRunner.setReferenceTelemetry(0f, 0, 0, emptyList(), emptyList())
         _uiState.update {
             it.copy(
                 refSourceType = ReferenceSourceType.NONE,
@@ -1940,6 +1957,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 customAudioFile = file
                 customAudioBuffer = pcm
                 services.quickJsRunner.setCustomAudioSource(file, pcm)
+                services.quickJsRunner.setCustomAudioTelemetry(
+                    name = nameMime.first,
+                    durationSec = pcm.durationSec,
+                    beatsSec = beats
+                )
                 _uiState.update {
                     it.copy(
                         customAudioName = nameMime.first,
@@ -1960,6 +1982,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         customAudioFile = null
         customAudioBuffer = null
         services.quickJsRunner.setCustomAudioSource(null, null)
+        services.quickJsRunner.setCustomAudioTelemetry("", 0f, emptyList())
         _uiState.update {
             it.copy(customAudioName = "", customAudioDurationSec = 0f, customAudioBeats = emptyList())
         }
@@ -2258,7 +2281,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 val ah = if (planJson.aspectHeight > 0) planJson.aspectHeight else fallbackH
                 val (canvasW, canvasH) = computeCanvasSize(aw, ah, cur.maxCanvasEdge)
 
-                val durationSec = if (isImageMode) {
+                var durationSec = if (isImageMode) {
                     1f
                 } else {
                     max(
@@ -2290,7 +2313,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 tracker.setStatus("Initializing QuickJS & validating ${if (isImageMode) "image" else "frames"}...", 0.5f)
 
                 services.quickJsRunner.setReferenceAudioSource(cur.refFile, refAudioBuffer)
+                services.quickJsRunner.setReferenceTelemetry(
+                    durationSec = cur.refDurationSec,
+                    width = cur.refWidth,
+                    height = cur.refHeight,
+                    beatsSec = cur.refBeats,
+                    sceneCutsSec = cur.refSceneCuts
+                )
                 services.quickJsRunner.setCustomAudioSource(customAudioFile, customAudioBuffer)
+                services.quickJsRunner.setCustomAudioTelemetry(
+                    name = cur.customAudioName,
+                    durationSec = cur.customAudioDurationSec,
+                    beatsSec = cur.customAudioBeats
+                )
                 services.quickJsRunner.setActiveMaskPins(emptyList())
                 services.quickJsRunner.compileAndInitPipeline(
                     pipelineCode = parsed.code,
@@ -2298,6 +2333,18 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                     clips = cur.userClips,
                     editPlan = planJson.editPlan
                 )
+
+                if (!isImageMode) {
+                    services.quickJsRunner.dynamicDurationOverrideSec
+                        ?.takeIf { it.isFinite() && it > 0.2f }
+                        ?.let { dynDur ->
+                            if (abs(dynDur - durationSec) > 0.02f) {
+                                durationSec = dynDur
+                                _uiState.update { it.copy(totalDurationSec = dynDur) }
+                                appendLog("Dynamic runtime duration applied by script: ${"%.2f".format(dynDur)}s")
+                            }
+                        }
+                }
 
                 val probeTimes = if (isImageMode) {
                     listOf(0f)
@@ -2609,7 +2656,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 syncCrashCheckpoint("Stage 2: Compile & Validate (${canvasW}x${canvasH})", inProgress = true, forceFlush = true)
                 services.quickJsRunner.setReferenceAudioSource(cur.refFile, refAudioBuffer)
+                services.quickJsRunner.setReferenceTelemetry(
+                    durationSec = cur.refDurationSec,
+                    width = cur.refWidth,
+                    height = cur.refHeight,
+                    beatsSec = cur.refBeats,
+                    sceneCutsSec = cur.refSceneCuts
+                )
                 services.quickJsRunner.setCustomAudioSource(customAudioFile, customAudioBuffer)
+                services.quickJsRunner.setCustomAudioTelemetry(
+                    name = cur.customAudioName,
+                    durationSec = cur.customAudioDurationSec,
+                    beatsSec = cur.customAudioBeats
+                )
                 services.quickJsRunner.setActiveMaskPins(emptyList())
 
                 val validated = services.quickJsRunner.compileAndValidateTechnical(
@@ -2648,6 +2707,17 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 )
 
                 var activeCode = validated.code
+                if (!isImageMode) {
+                    services.quickJsRunner.dynamicDurationOverrideSec
+                        ?.takeIf { it.isFinite() && it > 0.2f }
+                        ?.let { dynDur ->
+                            if (abs(dynDur - durationSec) > 0.02f) {
+                                durationSec = dynDur
+                                _uiState.update { it.copy(totalDurationSec = dynDur) }
+                                appendLog("Dynamic runtime duration applied by script: ${"%.2f".format(dynDur)}s")
+                            }
+                        }
+                }
                 _uiState.update { it.copy(pipelineCodeText = activeCode) }
                 syncCrashCheckpoint("Stage 2: Post-Validation", inProgress = true, forceFlush = true)
 
@@ -3249,7 +3319,19 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 val cur = _uiState.value
                 services.quickJsRunner.setReferenceAudioSource(cur.refFile, refAudioBuffer)
+                services.quickJsRunner.setReferenceTelemetry(
+                    durationSec = cur.refDurationSec,
+                    width = cur.refWidth,
+                    height = cur.refHeight,
+                    beatsSec = cur.refBeats,
+                    sceneCutsSec = cur.refSceneCuts
+                )
                 services.quickJsRunner.setCustomAudioSource(customAudioFile, customAudioBuffer)
+                services.quickJsRunner.setCustomAudioTelemetry(
+                    name = cur.customAudioName,
+                    durationSec = cur.customAudioDurationSec,
+                    beatsSec = cur.customAudioBeats
+                )
                 val isImageMode = cur.outputMode == OutputMode.IMAGE
                 val hasRef = cur.refAnalysis != null
                 val rawFeedback = cur.qaFeedbackInput.trim()
@@ -3814,6 +3896,11 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         val st = _uiState.value
         if (!st.includeAudioTrack) return null to "disabled"
 
+        val audioOrigin = services.quickJsRunner.scriptAudioOrigin
+        if (audioOrigin == ScriptAudioOrigin.MUTED) {
+            return null to "script/muted"
+        }
+
         val scriptBuf = services.quickJsRunner.aiGeneratedAudioBuffer
             ?.takeIf { it.samples.isNotEmpty() && it.durationSec > 0.05f }
         val customBuf = customAudioBuffer
@@ -3822,11 +3909,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             ?.takeIf { it.samples.isNotEmpty() && it.durationSec > 0.05f }
 
         if (customBuf != null) {
-            return if (scriptBuf != null && shouldUseScriptAudioWithCustom(st.extraNotes, st.pipelineCodeText)) {
-                val label = if (isCustomAudioTrimmedInCode(st.pipelineCodeText)) {
-                    "script/trimmed-custom"
-                } else {
-                    "script/user-override"
+            val allowScript = scriptBuf != null && (
+                audioOrigin == ScriptAudioOrigin.TIMELINE_MIX ||
+                    audioOrigin == ScriptAudioOrigin.TRIMMED_CUSTOM ||
+                    shouldUseScriptAudioWithCustom(st.extraNotes, st.pipelineCodeText)
+                )
+            return if (allowScript) {
+                val label = when {
+                    audioOrigin == ScriptAudioOrigin.TIMELINE_MIX -> "script/timeline-mix"
+                    audioOrigin == ScriptAudioOrigin.TRIMMED_CUSTOM || isCustomAudioTrimmedInCode(st.pipelineCodeText) -> "script/trimmed-custom"
+                    else -> "script/user-override"
                 }
                 scriptBuf to label
             } else {
@@ -3835,11 +3927,16 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         if (refBuf != null) {
-            return if (scriptBuf != null && shouldUseScriptAudioWithReference(st.extraNotes, st.pipelineCodeText)) {
-                val label = if (isReferenceAudioTrimmedInCode(st.pipelineCodeText)) {
-                    "script/trimmed-reference"
-                } else {
-                    "script/user-override"
+            val allowScript = scriptBuf != null && (
+                audioOrigin == ScriptAudioOrigin.TIMELINE_MIX ||
+                    audioOrigin == ScriptAudioOrigin.TRIMMED_REF ||
+                    shouldUseScriptAudioWithReference(st.extraNotes, st.pipelineCodeText)
+                )
+            return if (allowScript) {
+                val label = when {
+                    audioOrigin == ScriptAudioOrigin.TIMELINE_MIX -> "script/timeline-mix"
+                    audioOrigin == ScriptAudioOrigin.TRIMMED_REF || isReferenceAudioTrimmedInCode(st.pipelineCodeText) -> "script/trimmed-reference"
+                    else -> "script/user-override"
                 }
                 scriptBuf to label
             } else {
@@ -3848,7 +3945,13 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         return if (scriptBuf != null) {
-            scriptBuf to "script/clip-or-synth"
+            val label = when (audioOrigin) {
+                ScriptAudioOrigin.TIMELINE_MIX -> "script/timeline-mix"
+                ScriptAudioOrigin.TRIMMED_REF -> "script/trimmed-reference"
+                ScriptAudioOrigin.TRIMMED_CUSTOM -> "script/trimmed-custom"
+                else -> "script/clip-or-synth"
+            }
+            scriptBuf to label
         } else {
             null to "none"
         }
