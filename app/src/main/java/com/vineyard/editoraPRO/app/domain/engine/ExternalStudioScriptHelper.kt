@@ -70,7 +70,7 @@ object ExternalStudioScriptHelper {
                 if (refSceneCuts.isNotEmpty()) "  Detected visual cuts (sec): $refSceneCuts" else null,
                 if (refBeats.isNotEmpty()) "  Detected audio beats (sec): $refBeats" else null,
                 if (refHasAudio) {
-                    "  Note: Reference Video audio IS the PRIMARY DEFAULT SOUNDTRACK for this edit (automatically supplied by the app even when user images or user video clips are uploaded and visually trimmed in `editPlan`). Leave `runtime.setAudioBuffer(...)` UNCALLED to play the full Reference Audio! Only call `await runtime.extractReferenceAudioRange(startSec, endSec)` + `runtime.setAudioBuffer(ab)` if the user explicitly asks to trim the Reference Video/audio. Do NOT extract user clip audio (`clips[idx]`) or synthesize `OfflineAudioContext` audio unless the user prompt EXPLICITLY asks to replace Reference Audio with user clip audio!"
+                    "  Note: Reference Video audio is the PRIMARY DEFAULT SOUNDTRACK for this edit (automatically supplied by the app even when user images or user video clips are uploaded and visually trimmed or slowed in `editPlan`). Accessible dynamically via `runtime.refInfo.audioDuration` and `runtime.refInfo.beats`. Leave audio APIs UNCALLED to play the full Reference Audio from 0.0s to end. Only call `runtime.setAudioTimeline([...])` or `runtime.extractReferenceAudioRange(...)` if you want to trim reference audio, duck volume under speech, or switch between reference audio and user clip audio."
                 } else {
                     "  Note: The Reference Video loaded in app has NO playable audio track (`hasAudio=false`)."
                 }
@@ -95,30 +95,34 @@ object ExternalStudioScriptHelper {
             }
             val priorityRules = when {
                 hasCustomAudio -> listOf(
-                    "  1. CUSTOM AUDIO IS PRIMARY: Leave `runtime.setAudioBuffer(...)` UNCALLED to use the full uncut Custom Audio track automatically.",
-                    "  2. TRIMMING CUSTOM AUDIO: If the user prompt asks to trim/cut Custom Audio to `[startSec, endSec]`, extract `const ab = await runtime.extractCustomAudioRange(startSec, endSec);` and call `if (ab) runtime.setAudioBuffer(ab);`.",
-                    "  3. USER CLIP AUDIO OVERRIDE ONLY IF EXPLICITLY REQUESTED: Do NOT extract `clips[idx]` audio or synthesize `OfflineAudioContext` audio over Custom Audio unless the user prompt EXPLICITLY asks to replace Custom Audio with a user video clip's own audio!"
+                    "  1. CUSTOM AUDIO IS PRIMARY DEFAULT: Leave audio APIs UNCALLED to play the full uncut Custom Audio track automatically from 0.0s to end.",
+                    "  2. DYNAMIC TIMELINE & TRIMMING: Use `await runtime.setAudioTimeline(segments)` to trim Custom Audio, duck music volume (`gain: 0.2`) under voice, mute timeline windows (leave a gap or set `gain: 0`), or switch to clip audio when requested by the prompt.",
+                    "  3. NO ACCIDENTAL OVERRIDE: Do NOT extract `clips[idx]` audio or synthesize `OfflineAudioContext` audio over Custom Audio unless the prompt explicitly requests it!"
                 )
                 hasActiveRefAudio -> listOf(
-                    "  1. REFERENCE VIDEO AUDIO IS PRIMARY (DEFAULT): Leave `runtime.setAudioBuffer(...)` UNCALLED so the app automatically supplies the Step 1 Reference Video's audio — even when user images OR user video clips (`hasAudio=true`) are uploaded and visually trimmed in `editPlan`!",
-                    "  2. TRIMMING REFERENCE AUDIO: ONLY if the user prompt asks to trim/cut the Reference Video or its audio to `[startSec, endSec]`, extract `const ab = await runtime.extractReferenceAudioRange(startSec, endSec);` and call `if (ab) runtime.setAudioBuffer(ab);`.",
-                    "  3. USER CLIP AUDIO ONLY IF EXPLICITLY REQUESTED: ONLY call `await runtime.extractAudioRange(clips[idx], startSec, endSec)` + `runtime.setAudioBuffer(ab)` if the user prompt EXPLICITLY asks to use/keep a user video clip's own audio instead of the Reference Video's audio (or asks to mute/replace reference audio)! NEVER extract user clip audio just because a user video was visually cut/trimmed in `editPlan`, and NEVER overwrite Reference Video audio with `OfflineAudioContext` synth audio!"
+                    "  1. REFERENCE VIDEO AUDIO IS PRIMARY DEFAULT: Step 1 Reference Video audio (`runtime.refInfo.audioDuration`) is automatically supplied by the app as the master soundtrack — even when user images OR user video clips (`clips[0..N-1]`, `hasAudio=true`) are uploaded and visually trimmed or slowed in `editPlan`! Leave audio APIs UNCALLED to play the full uncut Reference Video audio from 0.0s to end.",
+                    "  2. MULTI-SOURCE AUDIO SEQUENCING & SWITCHING (`runtime.setAudioTimeline`): Whenever the user prompt asks for audio control across clips (e.g. use Reference Audio on clip 0, stop music and play original clip audio on clip 1 & 2, mute clip 3, trim audio in particular timeline ranges, duck music volume under dialogue, or two-preview workflow->result playback), use `await runtime.setAudioTimeline(segments)` where each segment is `{ source: 'ref' | clips[idx] | 'custom', inSec: 0, outSec: -1, atSec: 0, gain: 1.0, fadeInSec: 0, fadeOutSec: 0, speed: 1.0 }`.",
+                    "  3. TIMELINE TRIMMING & MUTING: To trim Reference Audio to any timeline range `[startSec..endSec]`, pass `{ source: 'ref', inSec: startSec, outSec: endSec, atSec: 0 }`. To mute a specific timeline window or clip, leave a gap at that `atSec` or set `gain: 0.0`.",
+                    "  4. NO ACCIDENTAL OVERWRITE: NEVER extract `clips[idx]` audio just because a video clip was visually cut/trimmed in `editPlan`, and NEVER overwrite Reference Video audio with `OfflineAudioContext` synth audio unless explicitly instructed by the prompt!"
                 )
                 else -> listOf(
-                    "  1. USER VIDEO CLIP AUDIO TRIMMING: When trimming a user video clip `[inSec, outSec]` with its original audio (`hasAudio=true`), extract the matching `[inSec, outSec]` range via `const ab = await runtime.extractAudioRange(clips[idx], inSec, outSec);` and call `if (ab) runtime.setAudioBuffer(ab);` so audio matches the trimmed visuals 1:1 (you can apply short fade-in/fade-out via `OfflineAudioContext` if desired).",
-                    "  2. CUSTOM / REFERENCE AUDIO FALLBACK: If Step 2A Custom Audio or Step 1 Reference Audio is attached in the app and the user wants the full uncut track, leave `setAudioBuffer` uncalled (or extract a slice with `extractCustomAudioRange` / `extractReferenceAudioRange` if trimming).",
-                    "  3. SYNTHESIZED BEAT FALLBACK: Only if NO Reference Audio, NO Custom Audio, and NO user clip audio are used AND the edit needs beat-synced rhythm (e.g. photo collage / procedural animation), synthesize a beat track via `OfflineAudioContext` and pass it to `runtime.setAudioBuffer(...)`."
+                    "  1. MULTI-CLIP AUDIO TIMELINE: Inside `init(clips)`, use `await runtime.setAudioTimeline(segments)` to sequence and mix audio from any uploaded video clip (`hasAudio=true`). Supports trimming `[inSec..outSec]`, timeline placement `atSec`, muting gaps (`gain: 0`), ducking, and crossfades.",
+                    "  2. FALLBACK & SYNTHESIS: If Custom/Reference Audio is present in the app, leave audio uncalled to play it full. If NO audio exists and sound is implied, synthesize rhythm with `OfflineAudioContext`."
                 )
             }
 
             customHeader + (listOf(
-                "AUDIO RESOLUTION, UNLIMITED DURATION & ON-THE-FLY TRIMMING (NO 90s LIMIT):",
+                "AUDIO RESOLUTION, DYNAMIC DURATION & MULTI-SOURCE TIMELINE (NO 90s LIMIT):",
                 "- UNLIMITED AUDIO LENGTH: The engine has NO fixed 90s or 300s cap. Full audio of ANY duration (e.g., 5m, 15m, 1h+) is supported.",
-                "- ON-THE-FLY AUDIO TRIMMING APIs (usable inside `async function init(clips)`):",
-                "  * User Video Clip audio: `const ab = await runtime.extractAudioRange(clips[idx], startSec, endSec);` (or `await runtime.extractAudio(clips[idx], startSec, endSec)` / `runtime.sliceAudioBuffer(fullBuf, startSec, endSec)`). Each returned AudioBuffer supports `.sampleRate`, `.duration`, `.numberOfChannels`, `.getChannelData(ch)`, and `.slice(s, e)`.",
-                "  * Step 1 Reference Video audio: `const ab = await runtime.extractReferenceAudioRange(startSec, endSec);` (or `await runtime.extractReferenceAudio(startSec, endSec)`).",
-                "  * Step 2A Custom Attached Music/Audio: `const ab = await runtime.extractCustomAudioRange(startSec, endSec);` (or `await runtime.extractCustomAudio(startSec, endSec)`).",
-                "- PRIORITY & PLAYBACK RULES:"
+                "- DYNAMIC RUNTIME TELEMETRY (read-only in JS):",
+                "  * `runtime.refInfo`: `{ loaded, hasAudio, duration, audioDuration, width, height, beats, sceneCuts }`",
+                "  * `runtime.customAudioInfo`: `{ loaded, name, duration, beats }`",
+                "- DYNAMIC TIMELINE SIZING (`runtime.setDuration`):",
+                "  * Call `runtime.setDuration(seconds)` inside `init(clips)` on the fly! Use this to match the exact Reference Audio duration (`runtime.refInfo.audioDuration`), Custom Audio duration, slowed video duration, or the sum of kept clip segments so no audio or video gets cut off.",
+                "- NATIVE MULTI-SOURCE AUDIO SEQUENCER (`await runtime.setAudioTimeline(segments)`):",
+                "  * Each entry in `segments`: `{ source: 'ref' | 'custom' | clips[idx] | audioBuffer, inSec: 0, outSec: -1, atSec: 0, gain: 1.0, fadeInSec: 0, fadeOutSec: 0, speed: 1.0 }`.",
+                "  * Use this for: multi-clip audio switching (e.g. Preview 1 uses Reference Music -> stops music -> Preview 2 & 3 play clip audio), muting particular timeline windows (`gain: 0` or gap), ducking music volume (`gain: 0.2` under voice), trimming audio from any source `[inSec..outSec]`, or muting all audio (`await runtime.setAudioTimeline([])`).",
+                "- AUDIO PRIORITY & PLAYBACK RULES:"
             ) + priorityRules).joinToString("\n")
         }
 
@@ -221,11 +225,11 @@ object ExternalStudioScriptHelper {
         ) + qrDirectiveLines + listOf(
             "",
             "CRITICAL ENGINEERING & QUALITY RULES (NOTHING HARDCODED):",
-            "1. MATCH FILE ALIGNMENT BY NAME & INDEX: Map `clips[0]`..`clips[N-1]` strictly according to the ALIGNED USER MEDIA ORDER above (beginning -> middle -> end).",
+            "1. MATCH FILE ALIGNMENT BY NAME & INDEX: Map `clips[0]`..`clips[N-1]` strictly according to the ALIGNED USER MEDIA ORDER above (beginning -> middle -> end). If the user prompt requests removing or omitting unwanted clips, simply omit those clip indices from your timeline blueprint and renderFrame loops!",
             "2. NO STRETCHED/SQUASHED PANELS: Always draw images/videos using `runtime.drawCover(ctx, frame, x, y, w, h, zoom)` — NEVER raw stretched `ctx.drawImage(...)`!",
             "3. DYNAMIC SEGMENTATION CHOICE: Decide dynamically between `runtime.segmentMediaPipe` vs `runtime.segmentSam` (pass `{}` for zero-click auto-prompt, or `runtime.detectBoxes` + `runtime.segmentSam` for multi-subject scenes) per the Engine Selection Rules & User Prompt above — never hardcode! For still photos, `runtime.segmentSam(...)` automatically routes through the universal Slot 1 vision engine (or built-in EdgeSAM fallback if empty). Reuse a single consistent `(segW, segH)` per clip so mask caching is 100% instantaneous!",
             "4. SHADERS & COMPOSITING ISOLATION: Use `await runtime.runShader(...)` for FBM procedural skies/smoke, motion blur, bloom, flashes, and grading. PREMULTIPLIED ALPHA GLSL: On transparent shader outputs (`gl_FragColor = vec4(rgb, a)`), RGB MUST NEVER exceed Alpha (`rgb <= vec3(a)`). Always ensure `vec3 outRgb = clamp(rgb, 0.0, 1.0) * a; gl_FragColor = vec4(outRgb, a);` so glow/erosion edges never glitch into teal-green! Always perform `source-in`/`destination-in` tinting on an isolated `runtime.getCanvas(...)`, never directly on main `ctx`.",
-            "5. RESOLUTION-INDEPENDENT SCALING & TIMING: Compute every size, coordinate, lineWidth, and font proportionally from `(width, height)`. Parameter `t` is in seconds (`0..duration`); never multiply `t * duration`.${if (outputMode == OutputMode.IMAGE) " In Still Image Mode, set totalDurationSec: 1.0." else ""}",
+            "5. RESOLUTION-INDEPENDENT SCALING, TIMING & DYNAMIC DURATION: Compute every size, coordinate, lineWidth, and font proportionally from `(width, height)`. Parameter `t` is in seconds (`0..duration`); never multiply `t * duration`. Inside `init(clips)`, scripts CAN call `runtime.setDuration(totalSec)` on the fly to dynamically size the timeline to the exact Reference Audio, Custom Audio, slowed clip duration, or sum of kept segments!${if (outputMode == OutputMode.IMAGE) " In Still Image Mode, set totalDurationSec: 1.0." else ""}",
             "6. APP TECHNICAL VALIDATION COMPLIANCE: The app automatically validates test frames. Your rendered output must contain real visible, non-black, non-uniform content (`nonBlackPct >= 1% && flatPct < 96%`). Always draw background visuals on `ctx` first (unless delivering a transparent PNG cutout)!",
             "7. SELF-CONTAINED SCRIPT: Include any helper functions directly in the script so it runs standalone in QuickJS without external imports.",
             ""
