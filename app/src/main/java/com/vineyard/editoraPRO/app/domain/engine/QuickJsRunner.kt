@@ -40,7 +40,9 @@ import kotlin.coroutines.coroutineContext
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.tanh
 
 data class TechnicalValidationResult(
     val code: String,
@@ -106,10 +108,34 @@ class QuickJsRunner(
     private var refAudioBuffer: PcmAudioBuffer? = null
 
     @Volatile
+    private var refDurationSecMeta: Float = 0f
+
+    @Volatile
+    private var refWidthMeta: Int = 0
+
+    @Volatile
+    private var refHeightMeta: Int = 0
+
+    @Volatile
+    private var refBeatsMeta: List<Double> = emptyList()
+
+    @Volatile
+    private var refSceneCutsMeta: List<Double> = emptyList()
+
+    @Volatile
     private var customAudioFile: File? = null
 
     @Volatile
     private var customAudioBuffer: PcmAudioBuffer? = null
+
+    @Volatile
+    private var customAudioNameMeta: String = ""
+
+    @Volatile
+    private var customAudioDurationSecMeta: Float = 0f
+
+    @Volatile
+    private var customAudioBeatsMeta: List<Double> = emptyList()
 
     @Volatile
     private var isExportMode: Boolean = false
@@ -128,6 +154,14 @@ class QuickJsRunner(
 
     @Volatile
     private var currentRenderTSec: Float = 0f
+
+    @Volatile
+    var dynamicDurationOverrideSec: Float? = null
+        private set
+
+    @Volatile
+    var scriptAudioOrigin: ScriptAudioOrigin = ScriptAudioOrigin.NONE
+        private set
 
     @Volatile
     var aiGeneratedAudioBuffer: PcmAudioBuffer? = null
@@ -150,9 +184,33 @@ class QuickJsRunner(
         refAudioBuffer = buffer
     }
 
+    fun setReferenceTelemetry(
+        durationSec: Float,
+        width: Int,
+        height: Int,
+        beatsSec: List<Double>,
+        sceneCutsSec: List<Double>
+    ) {
+        refDurationSecMeta = durationSec
+        refWidthMeta = width
+        refHeightMeta = height
+        refBeatsMeta = beatsSec.toList()
+        refSceneCutsMeta = sceneCutsSec.toList()
+    }
+
     fun setCustomAudioSource(file: File?, buffer: PcmAudioBuffer?) {
         customAudioFile = file
         customAudioBuffer = buffer
+    }
+
+    fun setCustomAudioTelemetry(
+        name: String,
+        durationSec: Float,
+        beatsSec: List<Double>
+    ) {
+        customAudioNameMeta = name
+        customAudioDurationSecMeta = durationSec
+        customAudioBeatsMeta = beatsSec.toList()
     }
 
     fun setExportMode(enabled: Boolean) {
@@ -490,6 +548,13 @@ class QuickJsRunner(
                     num(args, 7, 35f)
                 )
             }
+            function("setDuration") { args ->
+                val dur = num(args, 0, -1f)
+                if (dur.isFinite() && dur > 0.1f) {
+                    setDuration(dur)
+                }
+                null
+            }
             function("extractAudio") { args ->
                 val rawTarget = str(args, 0).lowercase()
                 when (rawTarget) {
@@ -510,10 +575,16 @@ class QuickJsRunner(
             function("extractCustomAudio") { _ ->
                 audioBufferToJsMap(customAudioBuffer, null, "custom")
             }
-            function("clearAudioBuffer") { _ -> aiGeneratedAudioBuffer = null; null }
+            function("clearAudioBuffer") { _ ->
+                aiGeneratedAudioBuffer = null
+                scriptAudioOrigin = ScriptAudioOrigin.NONE
+                null
+            }
             function("setAudioFromClip") { args ->
                 val idx = (args.getOrNull(0) as? Number)?.toInt() ?: -1
-                aiGeneratedAudioBuffer = clipsList.getOrNull(idx)?.audioBuffer
+                val buf = clipsList.getOrNull(idx)?.audioBuffer
+                aiGeneratedAudioBuffer = buf
+                scriptAudioOrigin = if (buf != null) ScriptAudioOrigin.CLIP_OR_SYNTH else ScriptAudioOrigin.NONE
                 null
             }
             function("setAudioFromSourceSlice") { args ->
@@ -543,6 +614,11 @@ class QuickJsRunner(
                     }
                     if (absEnd > absStart) {
                         aiGeneratedAudioBuffer = srcBuf.slice(absStart, absEnd)
+                        scriptAudioOrigin = when {
+                            baseTag == "ref" -> ScriptAudioOrigin.TRIMMED_REF
+                            baseTag == "custom" -> ScriptAudioOrigin.TRIMMED_CUSTOM
+                            else -> ScriptAudioOrigin.CLIP_OR_SYNTH
+                        }
                     }
                 }
                 null
@@ -551,11 +627,17 @@ class QuickJsRunner(
                 val bytes = args.getOrNull(0) as? ByteArray ?: return@function null
                 val sr = (args.getOrNull(1) as? Number)?.toInt()?.coerceAtLeast(1000) ?: 44100
                 val ch = (args.getOrNull(2) as? Number)?.toInt()?.coerceAtLeast(1) ?: 1
+                val originTag = str(args, 3).lowercase()
                 val fb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
                 val floats = FloatArray(fb.remaining())
                 fb.get(floats)
                 val dur = (floats.size / ch).toFloat() / sr.toFloat()
                 aiGeneratedAudioBuffer = PcmAudioBuffer(floats, sr, ch, dur)
+                scriptAudioOrigin = when {
+                    originTag == "ref" || originTag.startsWith("ref@") -> ScriptAudioOrigin.TRIMMED_REF
+                    originTag == "custom" || originTag.startsWith("custom@") -> ScriptAudioOrigin.TRIMMED_CUSTOM
+                    else -> ScriptAudioOrigin.CLIP_OR_SYNTH
+                }
                 null
             }
             function("log") { args ->
@@ -663,6 +745,48 @@ class QuickJsRunner(
                 val buf = extractCustomAudioRange(startSec, endSec)
                 audioBufferToJsMap(buf, null, buildRangeSourceTag("custom", startSec, endSec, buf))
             }
+            asyncFunction("setAudioTimeline") { args ->
+                val rawList = args.getOrNull(0) as? List<*> ?: emptyList<Any?>()
+                val segments = rawList.mapNotNull { item ->
+                    val m = item as? Map<*, *> ?: return@mapNotNull null
+                    val sourceTag = m["sourceTag"]?.toString()?.trim().orEmpty()
+                    if (sourceTag.isBlank()) return@mapNotNull null
+                    val inSec = (m["inSec"] as? Number)?.toFloat() ?: 0f
+                    val outSec = (m["outSec"] as? Number)?.toFloat() ?: -1f
+                    val atSec = (m["atSec"] as? Number)?.toFloat() ?: 0f
+                    val gain = (m["gain"] as? Number)?.toFloat() ?: 1f
+                    val fadeInSec = (m["fadeInSec"] as? Number)?.toFloat() ?: 0f
+                    val fadeOutSec = (m["fadeOutSec"] as? Number)?.toFloat() ?: 0f
+                    val speed = (m["speed"] as? Number)?.toFloat() ?: 1f
+
+                    val rawBytes = m["bytes"] as? ByteArray
+                    val directBuf = if (rawBytes != null && rawBytes.isNotEmpty()) {
+                        val sr = (m["sampleRate"] as? Number)?.toInt()?.coerceAtLeast(1000) ?: 44100
+                        val ch = (m["channels"] as? Number)?.toInt()?.coerceAtLeast(1) ?: 1
+                        val fb = ByteBuffer.wrap(rawBytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
+                        val floats = FloatArray(fb.remaining())
+                        fb.get(floats)
+                        val dur = (floats.size / ch).toFloat() / sr.toFloat()
+                        PcmAudioBuffer(floats, sr, ch, dur)
+                    } else {
+                        null
+                    }
+
+                    AudioTimelineSegment(
+                        sourceTag = sourceTag,
+                        inSec = inSec,
+                        outSec = outSec,
+                        atSec = atSec,
+                        gain = gain,
+                        fadeInSec = fadeInSec,
+                        fadeOutSec = fadeOutSec,
+                        speed = speed,
+                        buffer = directBuf
+                    )
+                }
+                setAudioTimeline(segments)
+                aiGeneratedAudioBuffer?.durationSec?.toDouble() ?: 0.0
+            }
         }
     }
 
@@ -743,9 +867,22 @@ class QuickJsRunner(
             c2d.clearAllUserBuffers()
             val q = ensureQuickJsReady()
             aiGeneratedAudioBuffer = null
+            scriptAudioOrigin = ScriptAudioOrigin.NONE
+            dynamicDurationOverrideSec = null
 
             val planJson = json.encodeToString(editPlan)
             val escapedTools = toolsCode.ifBlank { "const tools = {};" }
+
+            val refLoaded = refAudioFile != null || refDurationSecMeta > 0.05f || refAudioBuffer != null
+            val refAudioDur = refAudioBuffer?.durationSec ?: 0f
+            val refDur = if (refDurationSecMeta > 0.05f) refDurationSecMeta else refAudioDur
+            val refHasAudio = refAudioBuffer != null && (refAudioBuffer?.durationSec ?: 0f) > 0.05f
+            val refBeatsJson = json.encodeToString(refBeatsMeta)
+            val refCutsJson = json.encodeToString(refSceneCutsMeta)
+
+            val customLoaded = customAudioFile != null || customAudioBuffer != null || customAudioDurationSecMeta > 0.05f
+            val customDur = customAudioBuffer?.durationSec ?: customAudioDurationSecMeta
+            val customBeatsJson = json.encodeToString(customAudioBeatsMeta)
 
             val clipObjsJs = clips.mapIndexed { idx, c ->
                 """{
@@ -772,6 +909,23 @@ class QuickJsRunner(
                   globalThis.__stage1Tools = typeof tools !== "undefined" ? tools : (globalThis.__stage1Tools || {});
                   globalThis.__activeEditPlan = $planJson;
                   globalThis.__activeClips = [$clipObjsJs];
+                  globalThis.__pendingAudioPromises = [];
+                  globalThis.__refInfo = {
+                    loaded: $refLoaded,
+                    hasAudio: $refHasAudio,
+                    duration: $refDur,
+                    audioDuration: $refAudioDur,
+                    width: $refWidthMeta,
+                    height: $refHeightMeta,
+                    beats: $refBeatsJson,
+                    sceneCuts: $refCutsJson
+                  };
+                  globalThis.__customAudioInfo = {
+                    loaded: $customLoaded,
+                    name: ${json.encodeToString(customAudioNameMeta)},
+                    duration: $customDur,
+                    beats: $customBeatsJson
+                  };
                 })();
                 """.trimIndent()
             )
@@ -807,6 +961,9 @@ class QuickJsRunner(
             globalThis.__mainCtxHandle = "__buf_main";
             globalThis.__mainCtxObj = globalThis.__makeCtx("__buf_main");
             await exported.init(globalThis.__activeClips);
+            if (Array.isArray(globalThis.__pendingAudioPromises) && globalThis.__pendingAudioPromises.length > 0) {
+              await Promise.all(globalThis.__pendingAudioPromises.slice());
+            }
             """.trimIndent()
         )
     }
@@ -972,17 +1129,23 @@ class QuickJsRunner(
                 if (currentCode.isBlank()) throw IllegalStateException("Missing renderPipelineCode.")
                 compileAndInitPipeline(currentCode, toolsCode, clips, editPlan)
 
+                val effectiveDurationSec = if (singleFrameOnly) {
+                    durationSec
+                } else {
+                    dynamicDurationOverrideSec?.takeIf { it.isFinite() && it > 0.2f } ?: durationSec
+                }
+
                 val probeTimes = if (singleFrameOnly) {
                     listOf(0f)
                 } else {
-                    buildValidationProbeTimes(durationSec, editPlan, extraTimes)
+                    buildValidationProbeTimes(effectiveDurationSec, editPlan, extraTimes)
                 }
                 var visibleFrames = 0
                 var flatDetail = ""
 
                 for (tt in probeTimes) {
                     coroutineContext.ensureActive()
-                    val bmp = renderFrame(canvasW, canvasH, tt, durationSec)
+                    val bmp = renderFrame(canvasW, canvasH, tt, effectiveDurationSec)
                     val stats: FramePixelStats = FrameExtractor.measureFrameStats(bmp, alphaAware = singleFrameOnly)
                     val hasPixels = stats.nonBlackPct >= 1 && stats.flatPct < 96
                     if (hasPixels) visibleFrames++
@@ -1623,6 +1786,189 @@ class QuickJsRunner(
 
     override fun setAudioBuffer(buffer: PcmAudioBuffer?) {
         aiGeneratedAudioBuffer = buffer
+        scriptAudioOrigin = if (buffer != null) ScriptAudioOrigin.CLIP_OR_SYNTH else ScriptAudioOrigin.NONE
+    }
+
+    override fun setDuration(durationSec: Float) {
+        if (durationSec.isFinite() && durationSec > 0.1f) {
+            dynamicDurationOverrideSec = durationSec.coerceIn(0.2f, 3600f)
+        }
+    }
+
+    override suspend fun setAudioTimeline(segments: List<AudioTimelineSegment>) {
+        val activeSegments = segments.filter { seg ->
+            seg.gain.isFinite() && seg.gain > 0.0001f && seg.sourceTag.isNotBlank()
+        }
+        if (activeSegments.isEmpty()) {
+            aiGeneratedAudioBuffer = null
+            scriptAudioOrigin = ScriptAudioOrigin.MUTED
+            onLog("Audio timeline: muted (0 active segments).")
+            return
+        }
+
+        data class ResolvedTimelineChunk(
+            val buffer: PcmAudioBuffer,
+            val atSec: Float,
+            val gain: Float,
+            val fadeInSec: Float,
+            val fadeOutSec: Float,
+            val speed: Float
+        )
+
+        var usesRef = false
+        var usesCustom = false
+        var usesClip = false
+        var usesBuffer = false
+
+        val resolvedChunks = withContext(Dispatchers.IO) {
+            val outList = mutableListOf<ResolvedTimelineChunk>()
+            for (seg in activeSegments) {
+                val tagParts = seg.sourceTag.split("@", limit = 2)
+                val baseTag = tagParts[0].lowercase()
+                val rangeParts = tagParts.getOrNull(1)?.split(":", limit = 2)
+                val baseOffset = rangeParts?.getOrNull(0)?.toFloatOrNull()?.takeIf { it.isFinite() && it >= 0f } ?: 0f
+                val baseLimit = rangeParts?.getOrNull(1)?.toFloatOrNull()?.takeIf { it.isFinite() && it > 0f }
+
+                val relIn = if (seg.inSec.isFinite()) seg.inSec.coerceAtLeast(0f) else 0f
+                val absIn = baseOffset + relIn
+                val absOut = if (!seg.outSec.isFinite() || seg.outSec < 0f) {
+                    baseLimit ?: -1f
+                } else {
+                    val rawAbsOut = baseOffset + seg.outSec.coerceAtLeast(0f)
+                    baseLimit?.let { min(it, rawAbsOut) } ?: rawAbsOut
+                }
+                if (absOut >= 0f && absOut <= absIn) continue
+
+                val resolvedBuf: PcmAudioBuffer? = when {
+                    baseTag == "ref" || baseTag == "reference" -> {
+                        usesRef = true
+                        extractReferenceAudioRange(absIn, absOut)
+                    }
+                    baseTag == "custom" || baseTag == "music" -> {
+                        usesCustom = true
+                        extractCustomAudioRange(absIn, absOut)
+                    }
+                    baseTag == "buffer" && seg.buffer != null -> {
+                        usesBuffer = true
+                        val b = seg.buffer
+                        val safeEnd = if (absOut < 0f) b.durationSec else absOut.coerceAtMost(b.durationSec)
+                        if (safeEnd > absIn) b.slice(absIn, safeEnd) else null
+                    }
+                    else -> {
+                        val clipIdx = if (baseTag.startsWith("clip:")) {
+                            baseTag.removePrefix("clip:").toIntOrNull()
+                        } else {
+                            parseClipIndex(baseTag)
+                        }
+                        if (clipIdx != null) {
+                            usesClip = true
+                            extractAudioRange(clipIdx, absIn, absOut)
+                        } else {
+                            null
+                        }
+                    }
+                }
+
+                if (resolvedBuf != null && resolvedBuf.samples.isNotEmpty() && resolvedBuf.durationSec > 0.01f) {
+                    outList.add(
+                        ResolvedTimelineChunk(
+                            buffer = resolvedBuf,
+                            atSec = if (seg.atSec.isFinite()) seg.atSec.coerceAtLeast(0f) else 0f,
+                            gain = seg.gain.coerceIn(0f, 4f),
+                            fadeInSec = if (seg.fadeInSec.isFinite()) seg.fadeInSec.coerceAtLeast(0f) else 0f,
+                            fadeOutSec = if (seg.fadeOutSec.isFinite()) seg.fadeOutSec.coerceAtLeast(0f) else 0f,
+                            speed = if (seg.speed.isFinite() && seg.speed > 0f) seg.speed.coerceIn(0.25f, 4f) else 1f
+                        )
+                    )
+                }
+            }
+            outList
+        }
+
+        if (resolvedChunks.isEmpty()) {
+            aiGeneratedAudioBuffer = null
+            scriptAudioOrigin = ScriptAudioOrigin.NONE
+            onLog("Audio timeline: no valid audio samples decoded from requested segments.")
+            return
+        }
+
+        val mixedResult = withContext(Dispatchers.Default) {
+            val outSr = resolvedChunks.maxOf { it.buffer.sampleRate }.coerceIn(16000, 48000)
+            val maxEndSec = resolvedChunks.maxOf { chunk ->
+                chunk.atSec + (chunk.buffer.durationSec / chunk.speed)
+            }
+            val totalFrames = ceil(maxEndSec * outSr).toInt().coerceAtLeast(1)
+            val outFloats = FloatArray(totalFrames * 2)
+
+            for (chunk in resolvedChunks) {
+                val srcBuf = chunk.buffer
+                val srcSr = srcBuf.sampleRate.coerceAtLeast(1000)
+                val srcCh = srcBuf.channels.coerceAtLeast(1)
+                val srcFrames = srcBuf.samples.size / srcCh
+                if (srcFrames <= 0) continue
+
+                val startFrame = (chunk.atSec * outSr).roundToInt().coerceIn(0, totalFrames)
+                val segDurSec = srcBuf.durationSec / chunk.speed
+                val segOutFrames = (segDurSec * outSr).roundToInt().coerceAtLeast(0)
+                val endFrame = (startFrame + segOutFrames).coerceAtMost(totalFrames)
+                val actualOutFrames = endFrame - startFrame
+                if (actualOutFrames <= 0) continue
+
+                val fadeInFrames = (chunk.fadeInSec * outSr).roundToInt()
+                val fadeOutFrames = (chunk.fadeOutSec * outSr).roundToInt()
+
+                for (i in 0 until actualOutFrames) {
+                    val outIdx = startFrame + i
+                    val srcPos = (i.toDouble() / outSr.toDouble()) * chunk.speed.toDouble() * srcSr.toDouble()
+                    val idx0 = srcPos.toInt()
+                    if (idx0 >= srcFrames) break
+                    val idx1 = min(srcFrames - 1, idx0 + 1)
+                    val frac = (srcPos - idx0).toFloat()
+
+                    val l0 = srcBuf.samples[idx0 * srcCh]
+                    val l1 = srcBuf.samples[idx1 * srcCh]
+                    val r0 = if (srcCh > 1) srcBuf.samples[idx0 * srcCh + 1] else l0
+                    val r1 = if (srcCh > 1) srcBuf.samples[idx1 * srcCh + 1] else l1
+
+                    var env = chunk.gain
+                    if (fadeInFrames > 0 && i < fadeInFrames) {
+                        env *= (i.toFloat() / fadeInFrames.toFloat())
+                    }
+                    val rem = actualOutFrames - i
+                    if (fadeOutFrames > 0 && rem < fadeOutFrames) {
+                        env *= (rem.toFloat() / fadeOutFrames.toFloat()).coerceAtLeast(0f)
+                    }
+
+                    val dstBase = outIdx * 2
+                    outFloats[dstBase] += (l0 + (l1 - l0) * frac) * env
+                    outFloats[dstBase + 1] += (r0 + (r1 - r0) * frac) * env
+                }
+            }
+
+            // Soft-limit any summed overlap peaks above +-1.0 without distorting normal audio
+            for (k in outFloats.indices) {
+                val v = outFloats[k]
+                if (v > 1f || v < -1f) {
+                    outFloats[k] = tanh(v.toDouble()).toFloat()
+                }
+            }
+
+            val finalDur = totalFrames.toFloat() / outSr.toFloat()
+            PcmAudioBuffer(outFloats, outSr, 2, finalDur)
+        }
+
+        aiGeneratedAudioBuffer = mixedResult
+        scriptAudioOrigin = when {
+            resolvedChunks.size == 1 && usesRef && !usesCustom && !usesClip && !usesBuffer ->
+                ScriptAudioOrigin.TRIMMED_REF
+            resolvedChunks.size == 1 && usesCustom && !usesRef && !usesClip && !usesBuffer ->
+                ScriptAudioOrigin.TRIMMED_CUSTOM
+            usesRef || usesCustom || resolvedChunks.size > 1 ->
+                ScriptAudioOrigin.TIMELINE_MIX
+            else ->
+                ScriptAudioOrigin.CLIP_OR_SYNTH
+        }
+        onLog("Audio timeline built natively (${resolvedChunks.size} segment(s), ${"%.2f".format(mixedResult.durationSec)}s, origin=$scriptAudioOrigin).")
     }
 
     private fun buildRangeSourceTag(
