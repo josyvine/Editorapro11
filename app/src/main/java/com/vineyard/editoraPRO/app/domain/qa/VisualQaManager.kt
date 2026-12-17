@@ -249,6 +249,16 @@ class VisualQaManager(
                         }
                     )
                     activeCode = healed.code
+                    if (!isImageMode) {
+                        quickJsRunner.dynamicDurationOverrideSec
+                            ?.takeIf { it.isFinite() && it > 0.2f }
+                            ?.let { dynDur ->
+                                if (abs(dynDur - currentDuration) > 0.02f) {
+                                    currentDuration = dynDur
+                                    onCanvasSizeUpdate(0, 0, dynDur)
+                                }
+                            }
+                    }
                     anyCodeChanged = true
                     bestCode = activeCode
                     onPipelineUpdated(activeCode, currentDuration)
@@ -485,12 +495,12 @@ class VisualQaManager(
                 "2. REAL GPU SHADERS FOR BLUR / SMEAR / BLOOM / GRADING: Use `runtime.runShader(key, width, height, fragmentGlsl, { u_tex: srcCanvas }, { u_amount: ..., u_time: t })`.",
                 "3. MULTI-STRAND LIGHT WISPS: Draw 6-10 overlapping thin organic spline strands with `ctx.globalCompositeOperation = 'lighter'`.",
                 "4. ASPECT RATIO & BACKGROUND REMOVAL VS. PRESERVATION (CRITICAL): Return updated `aspectWidth` and `aspectHeight` in `===JSON_RESULT===` if needed to match the primary user clip's native dimensions. ONLY keep the original unmasked video frame as the base background layer if the user explicitly requested keeping their background/premises intact! Whenever USER MAIN PROMPT or USER AUTO-FIX REQUEST asks to REMOVE background (`remove background`, `keep only my body`, `isolate subject`), NEVER call `runtime.drawCover(ctx, frame, ...)` on `ctx` behind the cutout — paint a clean solid/gradient/stylized backdrop FIRST (or leave transparent for PNG background removal), then draw the transparent `cutout` canvas directly with `runtime.drawCover(ctx, cutout, 0, 0, width, height, 1.0)` so the subject's original RGB face and clothes stay completely intact (never a black silhouette!).",
-                "5. COMPOSITING ISOLATION & NO PUTIMAGEDATA MASKING: Execute `source-in`/`destination-in` ONLY on an isolated offscreen `runtime.getCanvas('tempMask', width, height)` — NEVER on main `ctx` after drawing background! NEVER use `putImageData()` with `globalCompositeOperation = 'destination-in'` (Canvas2D `putImageData` ignores compositing modes and overwrites RGB pixels). Instead call `await runtime.segmentSam(...)` or `await runtime.segmentMediaPipe(...)`, which already return a transparent RGBA cutout canvas!",
+                "5. COMPOSITING ISOLATION & NO PUTIMAGEDATA MASKING: Execute `source-in`/`destination-in` ONLY on an isolated offscreen `runtime.getCanvas('maskTemp', width, height)` — NEVER on main `ctx` after drawing background! NEVER use `putImageData()` with `globalCompositeOperation = 'destination-in'` (Canvas2D `putImageData` ignores compositing modes and overwrites RGB pixels). Instead call `await runtime.segmentSam(...)` or `await runtime.segmentMediaPipe(...)`, which already return a transparent RGBA cutout canvas!",
                 "6. ENGINE SWITCHING, CUSTOM SLOTS & CACHE SAFETY: Honor any user-specified engine (`EdgeSAM`, `SAM`, `Slot 1`, `Slot 2`, `MediaPipe`). If `MediaPipe` (`getMediaPipeMask` / `segmentMediaPipe`) caused a missing body, dark silhouette, or clipped accessories, switch cleanly to `const cutout = await runtime.segmentSam(frame, Math.min(width, 720), Math.min(height, 720), {}, 0.14);` (which routes automatically through Custom Slot 2 for videos, Custom Slot 1 for photos & video fallback, or Built-in EdgeSAM when slots are empty). Reuse consistent `(segW, segH)` per clip and let `MaskCacheManager` cache masks so `Fix Mask` pins apply immediately!",
                 if (isImageMode) {
                     "7. DURATION & AUDIO: Still Image Mode — return `totalDurationSec: 1.0` and skip audio extraction."
                 } else {
-                    "7. DURATION & AUDIO: Return updated `totalDurationSec` if changed. Only call `runtime.extractAudio(...)` on video clips with `hasAudio=true` (never overwrite reference audio with silent images). Sync cuts and exponential ease-out zoom pulses to `beatsSec`/`sceneCuts`."
+                    "7. DURATION & AUDIO: Read `runtime.refInfo` / `runtime.customAudioInfo`, call `runtime.setDuration(...)` when matching audio/segment lengths dynamically, and use `await runtime.setAudioTimeline([...])` for any multi-source switching, trimming, muting, or ducking. Keep Reference Video / Custom Audio untouched (leave audio APIs uncalled) unless the user prompt explicitly requests trimming, muting, or switching to user clip audio. Sync cuts and exponential ease-out zoom pulses to `runtime.refInfo.beats` / `runtime.customAudioInfo.beats` / `sceneCuts`."
                 },
                 "8. Do NOT redeclare `const tools = ...`. Declare all variables cleanly inside each `if/else` branch.",
                 "",
@@ -570,6 +580,16 @@ class VisualQaManager(
                     }
                 )
                 activeCode = validated.code
+                if (!isImageMode) {
+                    quickJsRunner.dynamicDurationOverrideSec
+                        ?.takeIf { it.isFinite() && it > 0.2f }
+                        ?.let { dynDur ->
+                            if (abs(dynDur - currentDuration) > 0.02f) {
+                                currentDuration = dynDur
+                                onCanvasSizeUpdate(0, 0, dynDur)
+                            }
+                        }
+                }
                 anyCodeChanged = true
                 onPipelineUpdated(activeCode, currentDuration)
                 onLog("Visual QA Pass $pass fix compiled and verified!")
@@ -584,6 +604,11 @@ class VisualQaManager(
                 onCanvasSizeUpdate(prevW, prevH, prevDur)
                 activeCode = bestCode
                 quickJsRunner.compileAndInitPipeline(bestCode, toolsCode, clips, editPlan)
+                if (!isImageMode) {
+                    quickJsRunner.dynamicDurationOverrideSec
+                        ?.takeIf { it.isFinite() && it > 0.2f }
+                        ?.let { currentDuration = it }
+                }
                 onPipelineUpdated(activeCode, currentDuration)
                 break
             }
