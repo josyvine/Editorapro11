@@ -140,6 +140,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     private var bakedPinIds: List<String> = emptyList()
 
     init {
+        services.quickJsRunner.setDecodeMaxEdge(_uiState.value.maxCanvasEdge)
         syncCustomModelsToSegmenter()
         observeRewardedAdState()
     }
@@ -603,6 +604,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
     fun setMaxCanvasEdge(edge: Int) {
         val safe = if (edge == 720) 720 else 1080
         prefs.setMaxCanvasEdge(safe)
+        services.quickJsRunner.setDecodeMaxEdge(safe)
         _uiState.update { it.copy(maxCanvasEdge = safe) }
     }
 
@@ -3053,6 +3055,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 val (activeAudio, audioSource) = resolveActiveAudioSelection()
                 appendLog("Building fast playable preview proxy (480px @ 15fps, audio=${activeAudio != null} [$audioSource], pins=${pinsSnapshot.size})...")
+                val proxyMaxEdge = max(st.canvasWidth, st.canvasHeight).coerceAtMost(480).coerceAtLeast(320)
+                services.quickJsRunner.setDecodeMaxEdge(proxyMaxEdge)
                 services.quickJsRunner.setActiveMaskPins(pinsSnapshot)
                 services.quickJsRunner.setCaptureRawMaskSnapshot(false)
                 services.quickJsRunner.setExportMode(true)
@@ -3135,6 +3139,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 showToast("Preview cache failed: ${err.message}")
             } finally {
                 services.quickJsRunner.setExportMode(false)
+                services.quickJsRunner.setDecodeMaxEdge(_uiState.value.maxCanvasEdge)
                 services.quickJsRunner.setCaptureRawMaskSnapshot(true)
                 syncCrashCheckpoint("Idle", inProgress = false, forceFlush = true)
             }
@@ -3644,6 +3649,8 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 val (activeAudio, audioSource) = resolveActiveAudioSelection()
                 appendLog("Starting deterministic hardware MP4 export (${st.canvasWidth}x${st.canvasHeight} @ ${st.exportFps}fps, audio=${activeAudio != null} [$audioSource], pins=${pinsSnapshot.size}, watermark=$withWatermark)...")
+                val exportMaxEdge = max(st.canvasWidth, st.canvasHeight).coerceIn(320, 1920)
+                services.quickJsRunner.setDecodeMaxEdge(exportMaxEdge)
                 services.quickJsRunner.setActiveMaskPins(pinsSnapshot)
                 services.quickJsRunner.setCaptureRawMaskSnapshot(false)
                 services.quickJsRunner.setExportMode(true)
@@ -3749,6 +3756,7 @@ class StudioViewModel(application: Application) : AndroidViewModel(application) 
                 showToast("Export failed: ${err.message}")
             } finally {
                 services.quickJsRunner.setExportMode(false)
+                services.quickJsRunner.setDecodeMaxEdge(_uiState.value.maxCanvasEdge)
                 services.quickJsRunner.setCaptureRawMaskSnapshot(true)
                 syncCrashCheckpoint("Idle", inProgress = false, forceFlush = true)
             }
