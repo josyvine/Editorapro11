@@ -2,7 +2,6 @@ package com.vineyard.editoraPRO.app.domain.engine
 
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
-import android.os.Process
 import com.dokar.quickjs.QuickJs
 import com.dokar.quickjs.binding.asyncFunction
 import com.dokar.quickjs.binding.define
@@ -87,6 +86,7 @@ class QuickJsRunner(
     private val imageCache = ConcurrentHashMap<Int, Bitmap>()
     private val retrieverCache = ConcurrentHashMap<Int, MediaMetadataRetriever>()
     private val sequentialReaderCache = ConcurrentHashMap<Int, SequentialVideoFrameReader>()
+    private val loggedSeqFallbackClips = ConcurrentHashMap.newKeySet<Int>()
     private val clipSeekTimes = ConcurrentHashMap<Int, Float>()
     private val surfaceIsImage = ConcurrentHashMap<String, Boolean>()
     private val frameRingKeys = ArrayDeque<String>()
@@ -215,13 +215,8 @@ class QuickJsRunner(
 
     fun setExportMode(enabled: Boolean) {
         isExportMode = enabled
-        jsExecutor.execute {
-            runCatching {
-                Process.setThreadPriority(
-                    if (enabled) Process.THREAD_PRIORITY_DISPLAY else Process.THREAD_PRIORITY_DEFAULT
-                )
-            }
-            if (!enabled) {
+        if (!enabled) {
+            jsExecutor.execute {
                 releaseSequentialReaders()
             }
         }
@@ -235,6 +230,7 @@ class QuickJsRunner(
                 }
             }
             sequentialReaderCache.clear()
+            loggedSeqFallbackClips.clear()
         }
     }
 
@@ -959,7 +955,50 @@ class QuickJsRunner(
             }
             globalThis.__activeExported = exported;
             globalThis.__mainCtxHandle = "__buf_main";
-            globalThis.__mainCtxObj = globalThis.__makeCtx("__buf_main");
+            const __mainCtx = globalThis.__makeCtx("__buf_main");
+            const __rt = globalThis.runtime;
+            __mainCtx.runtime = __rt;
+            __mainCtx.getCanvas = __rt.getCanvas;
+            __mainCtx.runShader = __rt.runShader;
+            __mainCtx.getFrame = __rt.getFrame;
+            __mainCtx.drawCover = __rt.drawCover;
+            __mainCtx.segmentSubject = __rt.segmentSubject;
+            __mainCtx.getSubjectMask = __rt.getSubjectMask;
+            __mainCtx.segmentMediaPipe = __rt.segmentMediaPipe;
+            __mainCtx.getMediaPipeMask = __rt.getMediaPipeMask;
+            __mainCtx.segmentSam = __rt.segmentSam;
+            __mainCtx.getSamMask = __rt.getSamMask;
+            __mainCtx.detectBoxes = __rt.detectBoxes;
+            __mainCtx.chromaKey = __rt.chromaKey;
+            __mainCtx.seekClip = __rt.seekClip;
+            __mainCtx.extractAudio = __rt.extractAudio;
+            __mainCtx.extractAudioRange = __rt.extractAudioRange;
+            __mainCtx.extractReferenceAudio = __rt.extractReferenceAudio;
+            __mainCtx.extractReferenceAudioRange = __rt.extractReferenceAudioRange;
+            __mainCtx.extractCustomAudio = __rt.extractCustomAudio;
+            __mainCtx.extractCustomAudioRange = __rt.extractCustomAudioRange;
+            __mainCtx.sliceAudioBuffer = __rt.sliceAudioBuffer;
+            globalThis.__mainCtxObj = __mainCtx;
+
+            const __fnStr = exported.renderFrame.toString();
+            const __match = __fnStr.slice(0, 320).match(/\(([^)]*)\)/);
+            const __params = __match ? __match[1].split(",").map((s) => s.trim().toLowerCase()).filter(Boolean) : [];
+            const __defaults = ["ctx", "width", "height", "t", "duration", "clips", "runtime"];
+            globalThis.__renderParamKinds = __params.length > 0
+              ? __params.map((p, i) => {
+                  if (p.includes("clip") || p.includes("video") || p.includes("image") || p.includes("media") || p.includes("input") || p.includes("source")) return "clips";
+                  if (p === "ctx" || p.includes("context")) return "ctx";
+                  if (p === "runtime" || p.includes("helper")) return "runtime";
+                  if (p === "w" || p.includes("width")) return "width";
+                  if (p === "h" || p.includes("height")) return "height";
+                  if (p === "t" || p.includes("time") || p.includes("sec")) return "t";
+                  if (p.includes("progress")) return "progress";
+                  if (p === "duration" || p.includes("total") || p.includes("dur")) return "duration";
+                  return __defaults[i] !== undefined ? __defaults[i] : "null";
+                })
+              : __defaults;
+            globalThis.__renderArgs = new Array(globalThis.__renderParamKinds.length);
+
             await exported.init(globalThis.__activeClips);
             if (Array.isArray(globalThis.__pendingAudioPromises) && globalThis.__pendingAudioPromises.length > 0) {
               await Promise.all(globalThis.__pendingAudioPromises.slice());
@@ -987,73 +1026,28 @@ class QuickJsRunner(
             evaluateAsyncJs(
                 engine,
                 """
-                const ctx = globalThis.__mainCtxObj;
-                const fn = globalThis.__activeExported.renderFrame;
-                const width = $w;
-                const height = $h;
-                const t = $tSec;
-                const duration = $durationSec;
-                const clips = globalThis.__activeClips || [];
-                const runtime = globalThis.runtime;
-
-                ctx.runtime = runtime;
-                ctx.getCanvas = runtime.getCanvas;
-                ctx.runShader = runtime.runShader;
-                ctx.getFrame = runtime.getFrame;
-                ctx.drawCover = runtime.drawCover;
-                ctx.segmentSubject = runtime.segmentSubject;
-                ctx.getSubjectMask = runtime.getSubjectMask;
-                ctx.segmentMediaPipe = runtime.segmentMediaPipe;
-                ctx.getMediaPipeMask = runtime.getMediaPipeMask;
-                ctx.segmentSam = runtime.segmentSam;
-                ctx.getSamMask = runtime.getSamMask;
-                ctx.detectBoxes = runtime.detectBoxes;
-                ctx.chromaKey = runtime.chromaKey;
-                ctx.seekClip = runtime.seekClip;
-                ctx.extractAudio = runtime.extractAudio;
-                ctx.extractAudioRange = runtime.extractAudioRange;
-                ctx.extractReferenceAudio = runtime.extractReferenceAudio;
-                ctx.extractReferenceAudioRange = runtime.extractReferenceAudioRange;
-                ctx.extractCustomAudio = runtime.extractCustomAudio;
-                ctx.extractCustomAudioRange = runtime.extractCustomAudioRange;
-                ctx.sliceAudioBuffer = runtime.sliceAudioBuffer;
-
-                const fnStr = fn.toString();
-                const match = fnStr.slice(0, 320).match(/\(([^)]*)\)/);
-                const params = match ? match[1].split(",").map((s) => s.trim().toLowerCase()).filter(Boolean) : [];
-                let ret;
-                if (params.length > 0) {
-                  const args = [];
-                  for (let i = 0; i < params.length; i++) {
-                    const p = params[i];
-                    if (p.includes("clip") || p.includes("video") || p.includes("image") || p.includes("media") || p.includes("input") || p.includes("source")) {
-                      args.push(clips);
-                    } else if (p === "ctx" || p.includes("context")) {
-                      args.push(ctx);
-                    } else if (p === "runtime" || p.includes("helper")) {
-                      args.push(runtime);
-                    } else if (p === "w" || p.includes("width")) {
-                      args.push(width);
-                    } else if (p === "h" || p.includes("height")) {
-                      args.push(height);
-                    } else if (p === "t" || p.includes("time") || p.includes("sec")) {
-                      args.push(t);
-                    } else if (p.includes("progress")) {
-                      args.push(duration > 0 ? t / duration : 0);
-                    } else if (p === "duration" || p.includes("total") || p.includes("dur")) {
-                      args.push(duration);
-                    } else {
-                      const defaults = [ctx, width, height, t, duration, clips, runtime];
-                      args.push(defaults[i] !== undefined ? defaults[i] : null);
-                    }
+                const __ctx = globalThis.__mainCtxObj;
+                const __fn = globalThis.__activeExported.renderFrame;
+                const __kinds = globalThis.__renderParamKinds;
+                const __args = globalThis.__renderArgs;
+                const __clips = globalThis.__activeClips || [];
+                const __rt = globalThis.runtime;
+                for (let i = 0; i < __kinds.length; i++) {
+                  switch (__kinds[i]) {
+                    case "ctx": __args[i] = __ctx; break;
+                    case "width": __args[i] = $w; break;
+                    case "height": __args[i] = $h; break;
+                    case "t": __args[i] = $tSec; break;
+                    case "duration": __args[i] = $durationSec; break;
+                    case "clips": __args[i] = __clips; break;
+                    case "runtime": __args[i] = __rt; break;
+                    case "progress": __args[i] = $durationSec > 0 ? $tSec / $durationSec : 0; break;
+                    default: __args[i] = null; break;
                   }
-                  ret = await fn(...args);
-                } else {
-                  ret = await fn(ctx, width, height, t, duration, clips, runtime);
                 }
-
-                if (ret && ret.__handle && ret.__handle !== "__buf_main") {
-                  ctx.drawImage(ret, 0, 0, width, height);
+                const __ret = await __fn(...__args);
+                if (__ret && __ret.__handle && __ret.__handle !== "__buf_main") {
+                  __ctx.drawImage(__ret, 0, 0, $w, $h);
                 }
                 """.trimIndent()
             )
@@ -1292,6 +1286,14 @@ class QuickJsRunner(
         return ResolvedBitmap(bmp, isTemporary = !isImg, isImage = isImg)
     }
 
+    private fun exportFrameRingLimit(): Int {
+        return if (isExportMode) {
+            if (decodeMaxEdge <= 720) 12 else 8
+        } else {
+            if (decodeMaxEdge <= 720) 24 else 18
+        }
+    }
+
     private fun resolveSourceToHandleSync(raw: String): String? {
         if (c2d.getBitmap(raw)?.let { !it.isRecycled } == true) return raw
         val framePair = parseFrameHandle(raw)
@@ -1327,7 +1329,7 @@ class QuickJsRunner(
             c2d.putBitmapAsSurface(key, copy)
             frameRingKeys.remove(key)
             frameRingKeys.addLast(key)
-            val limit = if (isExportMode) 4 else if (decodeMaxEdge <= 720) 24 else 18
+            val limit = exportFrameRingLimit()
             while (frameRingKeys.size > limit) {
                 val oldKey = frameRingKeys.removeFirst()
                 if (oldKey != key) {
@@ -1354,7 +1356,7 @@ class QuickJsRunner(
             val reader = synchronized(seqReaderLock) {
                 if (isExportMode) {
                     sequentialReaderCache.getOrPut(clipIndex) {
-                        SequentialVideoFrameReader(clip.localFile, clip.durationSec, maxEdge)
+                        SequentialVideoFrameReader(clip.localFile, clip.durationSec, maxEdge, onLog)
                     }
                 } else {
                     null
@@ -1365,6 +1367,9 @@ class QuickJsRunner(
                     if (isExportMode) reader.readFrameAt(timeSec) else null
                 }
                 if (seqBmp != null) return seqBmp
+                if (loggedSeqFallbackClips.add(clipIndex)) {
+                    onLog("Sequential reader returned null for clip #$clipIndex (${clip.name}) — falling back to MediaMetadataRetriever.")
+                }
             }
         }
 
@@ -1395,55 +1400,45 @@ class QuickJsRunner(
     }
 
     override suspend fun getFrame(clipIndex: Int, timeSec: Float): String = withContext(Dispatchers.Default) {
-        val origPrio = if (isExportMode) Process.getThreadPriority(Process.myTid()) else Process.THREAD_PRIORITY_DEFAULT
-        if (isExportMode) {
-            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY) }
+        clipSeekTimes[clipIndex] = timeSec
+        val isImg = clipsList.getOrNull(clipIndex)?.isImage == true
+        val ringKey = if (isImg) {
+            "__frame_${clipIndex}_img"
+        } else {
+            val qTick = (timeSec * 60f).roundToInt()
+            "__frame_${clipIndex}_$qTick"
         }
-        try {
-            clipSeekTimes[clipIndex] = timeSec
-            val isImg = clipsList.getOrNull(clipIndex)?.isImage == true
-            val ringKey = if (isImg) {
-                "__frame_${clipIndex}_img"
-            } else {
-                val qTick = (timeSec * 60f).roundToInt()
-                "__frame_${clipIndex}_$qTick"
-            }
-            synchronized(frameRingLock) {
-                if (c2d.getBitmap(ringKey)?.let { !it.isRecycled } == true) {
-                    return@withContext ringKey
-                }
-            }
-            val bmp = extractClipBitmapSync(clipIndex, timeSec)
-                ?: Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
-            val copy = if (isImg) {
-                bmp.copy(Bitmap.Config.ARGB_8888, true) ?: Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
-            } else if (bmp.isMutable && bmp.config == Bitmap.Config.ARGB_8888 && !bmp.isRecycled) {
-                bmp
-            } else if (!bmp.isRecycled) {
-                val c = bmp.copy(Bitmap.Config.ARGB_8888, true)
-                bmp.recycle()
-                c ?: Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
-            } else {
-                Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
-            }
-            synchronized(frameRingLock) {
-                c2d.putBitmapAsSurface(ringKey, copy)
-                frameRingKeys.remove(ringKey)
-                frameRingKeys.addLast(ringKey)
-                val limit = if (isExportMode) 4 else if (decodeMaxEdge <= 720) 24 else 18
-                while (frameRingKeys.size > limit) {
-                    val oldKey = frameRingKeys.removeFirst()
-                    if (oldKey != ringKey) {
-                        c2d.removeSurface(oldKey)
-                    }
-                }
-            }
-            ringKey
-        } finally {
-            if (isExportMode) {
-                runCatching { Process.setThreadPriority(origPrio) }
+        synchronized(frameRingLock) {
+            if (c2d.getBitmap(ringKey)?.let { !it.isRecycled } == true) {
+                return@withContext ringKey
             }
         }
+        val bmp = extractClipBitmapSync(clipIndex, timeSec)
+            ?: Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+        val copy = if (isImg) {
+            bmp.copy(Bitmap.Config.ARGB_8888, true) ?: Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+        } else if (bmp.isMutable && bmp.config == Bitmap.Config.ARGB_8888 && !bmp.isRecycled) {
+            bmp
+        } else if (!bmp.isRecycled) {
+            val c = bmp.copy(Bitmap.Config.ARGB_8888, true)
+            bmp.recycle()
+            c ?: Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+        } else {
+            Bitmap.createBitmap(2, 2, Bitmap.Config.ARGB_8888)
+        }
+        synchronized(frameRingLock) {
+            c2d.putBitmapAsSurface(ringKey, copy)
+            frameRingKeys.remove(ringKey)
+            frameRingKeys.addLast(ringKey)
+            val limit = exportFrameRingLimit()
+            while (frameRingKeys.size > limit) {
+                val oldKey = frameRingKeys.removeFirst()
+                if (oldKey != ringKey) {
+                    c2d.removeSurface(oldKey)
+                }
+            }
+        }
+        ringKey
     }
 
     override fun drawCover(
