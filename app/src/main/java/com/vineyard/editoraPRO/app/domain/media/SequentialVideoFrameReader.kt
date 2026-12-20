@@ -1,28 +1,19 @@
 package com.vineyard.editoraPRO.app.domain.media
 
 import android.graphics.Bitmap
-import android.graphics.SurfaceTexture
+import android.media.Image
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
-import android.opengl.EGL14
-import android.opengl.EGLConfig
-import android.opengl.EGLContext
-import android.opengl.EGLDisplay
-import android.opengl.EGLSurface
-import android.opengl.GLES11Ext
-import android.opengl.GLES20
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.os.SystemClock
-import android.view.Surface
 import java.io.File
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -32,10 +23,10 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * True sequential hardware video frame decoder backed by MediaExtractor + MediaCodec + offscreen EGL14/GLES OES.
- * Seeks once to the start keyframe and steps forward frame-by-frame (~3-8 ms/frame) without re-decoding
- * whole GOPs per frame, eliminating the multi-minute/hour export stalls on long 1080p clips and minimized apps.
- * Automatically falls back to MediaMetadataRetriever if a device codec fails initialization.
+ * True sequential hardware video frame decoder backed by MediaExtractor + MediaCodec (COLOR_FormatYUV420Flexible).
+ * Uses direct getOutputImage() YUV_420_888 ByteBuffer readout instead of SurfaceTexture/EGL/onFrameAvailable,
+ * eliminating SurfaceTexture timeouts and glReadPixels stalls across all Android SoCs and DASH streams.
+ * Automatically falls back to MediaMetadataRetriever only if MediaCodec itself cannot decode the stream.
  */
 class SequentialVideoFrameReader(
     private val videoFile: File,
@@ -44,7 +35,6 @@ class SequentialVideoFrameReader(
     private val onLog: ((String) -> Unit)? = null
 ) {
     private val cacheLock = Any()
-    private val frameSync = Object()
 
     @Volatile
     private var isReleased: Boolean = false
@@ -52,45 +42,43 @@ class SequentialVideoFrameReader(
     @Volatile
     private var codecUnavailable: Boolean = false
 
-    @Volatile
-    private var frameAvailable: Boolean = false
-
     private var consecutiveHwFailures: Int = 0
+    private var loggedHwActive: Boolean = false
     private var lastTimeSec: Float = -1f
     private var lastBitmap: Bitmap? = null
 
-    // Dedicated threads for thread-affine EGLContext + MediaCodec and SurfaceTexture callback
+    // Dedicated decode thread for MediaExtractor + MediaCodec
     private var decodeThread: HandlerThread? = null
     private var decodeHandler: Handler? = null
-    private var callbackThread: HandlerThread? = null
-    private var callbackHandler: Handler? = null
 
     // Hardware sequential decoder state (accessed strictly on decodeThread)
     private var extractor: MediaExtractor? = null
     private var codec: MediaCodec? = null
+    private var activeMime: String = ""
     private var videoTrackIndex: Int = -1
+    private var rawTrackW: Int = 0
+    private var rawTrackH: Int = 0
     private var outW: Int = 0
     private var outH: Int = 0
     private var videoRotation: Int = 0
+    private var isBt709: Boolean = true
+    private var isFullRange: Boolean = false
     private var currentFramePtsUs: Long = -1L
     private var inputEos: Boolean = false
     private var outputEos: Boolean = false
 
-    // Offscreen EGL14 + OES SurfaceTexture state (accessed strictly on decodeThread)
-    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
-    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
-    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
-    private var oesTexId: Int = 0
-    private var glProgram: Int = 0
-    private var aPosLoc: Int = -1
-    private var aTexLoc: Int = -1
-    private var uStMatrixLoc: Int = -1
-    private var surfaceTexture: SurfaceTexture? = null
-    private var decoderSurface: Surface? = null
-    private var vertexBuf: FloatBuffer? = null
-    private var texCoordBuf: FloatBuffer? = null
-    private var readbackBuffer: ByteBuffer? = null
-    private val stMatrix = FloatArray(16)
+    // Reusable YUV -> ARGB conversion buffers (accessed strictly on decodeThread)
+    private var yBytes: ByteArray? = null
+    private var uBytes: ByteArray? = null
+    private var vBytes: ByteArray? = null
+    private var argbOut: IntArray? = null
+    private var xMap: IntArray? = null
+    private var yMap: IntArray? = null
+    private var cachedCropW: Int = 0
+    private var cachedCropH: Int = 0
+    private var cachedMapOutW: Int = 0
+    private var cachedMapOutH: Int = 0
+    private var cachedMapRot: Int = -1
 
     // Fallback retriever (used only if hardware MediaCodec initialization fails or repeatedly fails)
     private var fallbackRetriever: MediaMetadataRetriever? = null
@@ -138,7 +126,7 @@ class SequentialVideoFrameReader(
         }
     }
 
-    private fun storeLastBitmapFromBuffer(buf: ByteBuffer, clampedSec: Float, w: Int, h: Int) {
+    private fun storeAndCreateBitmap(pixels: IntArray, w: Int, h: Int, clampedSec: Float): Bitmap {
         synchronized(cacheLock) {
             var reusable = lastBitmap
             if (reusable == null || reusable.isRecycled || !reusable.isMutable || reusable.width != w || reusable.height != h) {
@@ -146,14 +134,16 @@ class SequentialVideoFrameReader(
                 reusable = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 lastBitmap = reusable
             }
-            buf.rewind()
-            reusable.copyPixelsFromBuffer(buf)
+            reusable.setPixels(pixels, 0, w, 0, 0, w, h)
             lastTimeSec = clampedSec
         }
+        val outBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        outBmp.setPixels(pixels, 0, w, 0, 0, w, h)
+        return outBmp
     }
 
     private fun readWithHardwareCodec(targetUs: Long, clampedSec: Float): Bitmap? {
-        val handler = ensureDecodeThreads() ?: return null
+        val handler = ensureDecodeThread() ?: return null
         if (Thread.currentThread() === decodeThread) {
             return decodeFrameOnThread(targetUs, clampedSec)
         }
@@ -166,7 +156,7 @@ class SequentialVideoFrameReader(
                 }
             } catch (err: Throwable) {
                 recordHwFailure("exception: ${err.message ?: err::class.java.simpleName}")
-                releaseCodecAndEglOnThread()
+                releaseCodecOnThread()
             } finally {
                 latch.countDown()
             }
@@ -180,20 +170,14 @@ class SequentialVideoFrameReader(
         return resultRef.get()
     }
 
-    private fun ensureDecodeThreads(): Handler? {
+    private fun ensureDecodeThread(): Handler? {
         synchronized(cacheLock) {
             if (isReleased) return null
-            if (decodeHandler != null && callbackHandler != null) return decodeHandler
-            val cbThread = HandlerThread("Editora-STCallback", Process.THREAD_PRIORITY_DEFAULT).apply {
-                isDaemon = true
-                start()
-            }
+            if (decodeHandler != null) return decodeHandler
             val decThread = HandlerThread("Editora-SeqDecode", Process.THREAD_PRIORITY_DEFAULT).apply {
                 isDaemon = true
                 start()
             }
-            callbackThread = cbThread
-            callbackHandler = Handler(cbThread.looper)
             decodeThread = decThread
             decodeHandler = Handler(decThread.looper)
             return decodeHandler
@@ -202,9 +186,9 @@ class SequentialVideoFrameReader(
 
     private fun decodeFrameOnThread(targetUs: Long, clampedSec: Float): Bitmap? {
         if (isReleased) return null
-        if (codec == null && !initCodecAndEglOnThread()) {
-            recordHwFailure("codec/EGL init failed", forceDisable = true)
-            releaseCodecAndEglOnThread()
+        if (codec == null && !initCodecOnThread()) {
+            recordHwFailure("codec init failed", forceDisable = true)
+            releaseCodecOnThread()
             return null
         }
 
@@ -219,32 +203,29 @@ class SequentialVideoFrameReader(
         if (needSeek) {
             runCatching { dec.flush() }.onFailure { err ->
                 recordHwFailure("flush failed: ${err.message}")
-                releaseCodecAndEglOnThread()
+                releaseCodecOnThread()
                 return null
             }
             ext.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             inputEos = false
             outputEos = false
             currentFramePtsUs = -1L
-            synchronized(frameSync) {
-                frameAvailable = false
-            }
         }
 
         val toleranceUs = 16_000L
         val info = MediaCodec.BufferInfo()
-        var renderedThisCall = false
+        var renderedBmp: Bitmap? = null
         val decodeStartMs = SystemClock.elapsedRealtime()
         val deadlineMs = if (needSeek) 8000L else 6000L
 
         while (!isReleased && currentFramePtsUs < targetUs - toleranceUs && !outputEos) {
             if (SystemClock.elapsedRealtime() - decodeStartMs > deadlineMs) {
                 recordHwFailure("decode deadline exceeded (${deadlineMs}ms, needSeek=$needSeek)")
-                releaseCodecAndEglOnThread()
+                releaseCodecOnThread()
                 return null
             }
 
-            // Feed up to 4 queued packets non-blockingly so the hardware decoder stays saturated
+            // Feed up to 4 queued packets non-blockingly so the decoder stays saturated
             if (!inputEos) {
                 for (feed in 0 until 4) {
                     val inIdx = dec.dequeueInputBuffer(0L)
@@ -263,9 +244,15 @@ class SequentialVideoFrameReader(
                 }
             }
 
-            // Drain decoded frames; on Surface output buffers, BufferInfo.size is often 0 on Android hardware decoders
             var outIdx = dec.dequeueOutputBuffer(info, 2_000L)
-            while (outIdx >= 0 && !isReleased) {
+            while (!isReleased) {
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    applyColorFormat(dec.outputFormat, rawTrackW, rawTrackH)
+                    outIdx = dec.dequeueOutputBuffer(info, 0L)
+                    continue
+                }
+                if (outIdx < 0) break
+
                 val ptsUs = info.presentationTimeUs
                 val isCodecConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                 val isEosFlag = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
@@ -273,25 +260,41 @@ class SequentialVideoFrameReader(
                     outputEos = true
                 }
 
-                if (isCodecConfig || (isEosFlag && info.size == 0 && currentFramePtsUs >= 0L)) {
+                if (isCodecConfig || info.size == 0 || (isEosFlag && currentFramePtsUs >= 0L)) {
                     dec.releaseOutputBuffer(outIdx, false)
                 } else {
                     val shouldRender = (ptsUs >= targetUs - toleranceUs) || isEosFlag
                     if (shouldRender) {
-                        synchronized(frameSync) {
-                            frameAvailable = false
+                        val img = runCatching { dec.getOutputImage(outIdx) }.getOrNull()
+                        if (img == null) {
+                            dec.releaseOutputBuffer(outIdx, false)
+                            recordHwFailure("getOutputImage returned null")
+                            releaseCodecOnThread()
+                            return null
                         }
-                        dec.releaseOutputBuffer(outIdx, true)
-                        if (!awaitAndDrawSurfaceToBuffer()) {
-                            recordHwFailure("SurfaceTexture wait timed out (>1500ms)")
-                            releaseCodecAndEglOnThread()
+                        val converted = try {
+                            convertImageToArgb(img)
+                        } finally {
+                            img.close()
+                        }
+                        dec.releaseOutputBuffer(outIdx, false)
+                        if (!converted) {
+                            recordHwFailure("YUV image conversion failed")
+                            releaseCodecOnThread()
                             return null
                         }
                         currentFramePtsUs = ptsUs
-                        renderedThisCall = true
+                        renderedBmp = storeAndCreateBitmap(argbOut!!, outW, outH, clampedSec)
+                        consecutiveHwFailures = 0
+                        if (!loggedHwActive) {
+                            loggedHwActive = true
+                            onLog?.invoke(
+                                "SeqDecode YUV active (${videoFile.name}): $activeMime, ${cachedCropW}x${cachedCropH} -> ${outW}x${outH}, rot=$videoRotation, bt709=$isBt709, fullRange=$isFullRange"
+                            )
+                        }
                         break
                     } else {
-                        // Skip GL render & readback on intermediate catch-up frames
+                        // Skip YUV conversion on intermediate catch-up frames
                         dec.releaseOutputBuffer(outIdx, false)
                         if (ptsUs > currentFramePtsUs) {
                             currentFramePtsUs = ptsUs
@@ -305,16 +308,7 @@ class SequentialVideoFrameReader(
         }
 
         if (isReleased) return null
-
-        if (renderedThisCall) {
-            val buf = readbackBuffer ?: return null
-            buf.rewind()
-            val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-            bmp.copyPixelsFromBuffer(buf)
-            storeLastBitmapFromBuffer(buf, clampedSec, outW, outH)
-            consecutiveHwFailures = 0
-            return bmp
-        }
+        if (renderedBmp != null) return renderedBmp
 
         // Reuse already rendered frame when stepping on same source cadence (e.g., 24fps source exported at 30fps)
         synchronized(cacheLock) {
@@ -327,57 +321,198 @@ class SequentialVideoFrameReader(
         }
 
         recordHwFailure("no frame rendered for targetUs=$targetUs")
-        releaseCodecAndEglOnThread()
+        releaseCodecOnThread()
         return null
     }
 
-    private fun awaitAndDrawSurfaceToBuffer(): Boolean {
-        val st = surfaceTexture ?: return false
-        synchronized(frameSync) {
-            var waited = 0L
-            while (!frameAvailable && !isReleased && waited < 1500L) {
-                val start = System.nanoTime()
-                runCatching { frameSync.wait(1500L - waited) }
-                waited += max(1L, (System.nanoTime() - start) / 1_000_000L)
-            }
-            if (!frameAvailable || isReleased) return false
-            frameAvailable = false
-        }
-
-        st.updateTexImage()
-        st.getTransformMatrix(stMatrix)
-
-        GLES20.glViewport(0, 0, outW, outH)
-        GLES20.glUseProgram(glProgram)
-
-        val vBuf = vertexBuf ?: return false
-        val tBuf = texCoordBuf ?: return false
-        vBuf.position(0)
-        tBuf.position(0)
-
-        GLES20.glEnableVertexAttribArray(aPosLoc)
-        GLES20.glVertexAttribPointer(aPosLoc, 2, GLES20.GL_FLOAT, false, 0, vBuf)
-
-        GLES20.glEnableVertexAttribArray(aTexLoc)
-        GLES20.glVertexAttribPointer(aTexLoc, 2, GLES20.GL_FLOAT, false, 0, tBuf)
-
-        GLES20.glUniformMatrix4fv(uStMatrixLoc, 1, false, stMatrix, 0)
-
-        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
-
-        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-
-        GLES20.glDisableVertexAttribArray(aPosLoc)
-        GLES20.glDisableVertexAttribArray(aTexLoc)
-
-        val buf = readbackBuffer ?: return false
+    private fun copyPlaneToArray(buf: ByteBuffer, existing: ByteArray?): Pair<ByteArray, Int> {
         buf.rewind()
-        GLES20.glReadPixels(0, 0, outW, outH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
+        val len = buf.remaining()
+        val arr = if (existing != null && existing.size >= len) existing else ByteArray(len)
+        buf.get(arr, 0, len)
+        return arr to len
+    }
+
+    private fun ensureCoordinateMaps(cropW: Int, cropH: Int, dstW: Int, dstH: Int, rot: Int) {
+        if (cachedCropW == cropW && cachedCropH == cropH &&
+            cachedMapOutW == dstW && cachedMapOutH == dstH && cachedMapRot == rot &&
+            xMap != null && yMap != null
+        ) {
+            return
+        }
+        val srcAxisW = if (rot == 90 || rot == 270) cropH else cropW
+        val srcAxisH = if (rot == 90 || rot == 270) cropW else cropH
+        val xm = IntArray(dstW)
+        val ym = IntArray(dstH)
+        if (dstW <= 1) {
+            xm[0] = 0
+        } else {
+            val maxSx = srcAxisW - 1
+            for (dx in 0 until dstW) {
+                xm[dx] = (dx * maxSx) / (dstW - 1)
+            }
+        }
+        if (dstH <= 1) {
+            ym[0] = 0
+        } else {
+            val maxSy = srcAxisH - 1
+            for (dy in 0 until dstH) {
+                ym[dy] = (dy * maxSy) / (dstH - 1)
+            }
+        }
+        xMap = xm
+        yMap = ym
+        cachedCropW = cropW
+        cachedCropH = cropH
+        cachedMapOutW = dstW
+        cachedMapOutH = dstH
+        cachedMapRot = rot
+    }
+
+    private fun convertImageToArgb(image: Image): Boolean {
+        val planes = image.planes
+        if (planes.size < 3) return false
+
+        val crop = image.cropRect
+        val cropLeft = crop.left.coerceIn(0, max(0, image.width - 1))
+        val cropTop = crop.top.coerceIn(0, max(0, image.height - 1))
+        val cropW = (crop.right - crop.left).coerceIn(1, max(1, image.width - cropLeft))
+        val cropH = (crop.bottom - crop.top).coerceIn(1, max(1, image.height - cropTop))
+
+        val rot = videoRotation
+        val dispW = if (rot == 90 || rot == 270) cropH else cropW
+        val dispH = if (rot == 90 || rot == 270) cropW else cropH
+        val maxDim = max(dispW, dispH).coerceAtLeast(1)
+        val scale = min(1f, maxEdge.toFloat() / maxDim.toFloat())
+        val dstW = ((dispW * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
+        val dstH = ((dispH * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
+
+        outW = dstW
+        outH = dstH
+        ensureCoordinateMaps(cropW, cropH, dstW, dstH, rot)
+
+        val (ya, yLen) = copyPlaneToArray(planes[0].buffer, yBytes)
+        val (ua, uLen) = copyPlaneToArray(planes[1].buffer, uBytes)
+        val (va, vLen) = copyPlaneToArray(planes[2].buffer, vBytes)
+        yBytes = ya
+        uBytes = ua
+        vBytes = va
+        if (yLen <= 0 || uLen <= 0 || vLen <= 0) return false
+
+        val totalPx = dstW * dstH
+        val out = argbOut?.takeIf { it.size == totalPx } ?: IntArray(totalPx).also { argbOut = it }
+
+        val yRowStride = planes[0].rowStride
+        val yPixelStride = planes[0].pixelStride
+        val uRowStride = planes[1].rowStride
+        val uPixelStride = planes[1].pixelStride
+        val vRowStride = planes[2].rowStride
+        val vPixelStride = planes[2].pixelStride
+
+        val xm = xMap!!
+        val ym = yMap!!
+        val maxYIdx = yLen - 1
+        val maxUIdx = uLen - 1
+        val maxVIdx = vLen - 1
+        val cropW1 = cropW - 1
+        val cropH1 = cropH - 1
+        val bt709 = isBt709
+        val fullRange = isFullRange
+
+        for (dy in 0 until dstH) {
+            val rowOut = dy * dstW
+            val my = ym[dy]
+            for (dx in 0 until dstW) {
+                val mx = xm[dx]
+                val sx: Int
+                val sy: Int
+                when (rot) {
+                    90 -> {
+                        sx = cropLeft + my
+                        sy = cropTop + (cropH1 - mx)
+                    }
+                    180 -> {
+                        sx = cropLeft + (cropW1 - mx)
+                        sy = cropTop + (cropH1 - my)
+                    }
+                    270 -> {
+                        sx = cropLeft + (cropW1 - my)
+                        sy = cropTop + mx
+                    }
+                    else -> {
+                        sx = cropLeft + mx
+                        sy = cropTop + my
+                    }
+                }
+
+                var yIdx = sy * yRowStride + sx * yPixelStride
+                if (yIdx > maxYIdx) yIdx = maxYIdx
+                val uvY = sy shr 1
+                val uvX = sx shr 1
+                var uIdx = uvY * uRowStride + uvX * uPixelStride
+                var vIdx = uvY * vRowStride + uvX * vPixelStride
+                if (uIdx > maxUIdx) uIdx = maxUIdx
+                if (vIdx > maxVIdx) vIdx = maxVIdx
+
+                val yRaw = ya[yIdx].toInt() and 0xFF
+                val uRaw = (ua[uIdx].toInt() and 0xFF) - 128
+                val vRaw = (va[vIdx].toInt() and 0xFF) - 128
+
+                var r: Int
+                var g: Int
+                var b: Int
+                if (fullRange) {
+                    if (bt709) {
+                        r = yRaw + ((403 * vRaw + 128) shr 8)
+                        g = yRaw - ((48 * uRaw + 120 * vRaw + 128) shr 8)
+                        b = yRaw + ((475 * uRaw + 128) shr 8)
+                    } else {
+                        r = yRaw + ((359 * vRaw + 128) shr 8)
+                        g = yRaw - ((88 * uRaw + 183 * vRaw + 128) shr 8)
+                        b = yRaw + ((454 * uRaw + 128) shr 8)
+                    }
+                } else {
+                    val c = yRaw - 16
+                    val c298 = if (c > 0) 298 * c else 0
+                    if (bt709) {
+                        r = (c298 + 459 * vRaw + 128) shr 8
+                        g = (c298 - 55 * uRaw - 136 * vRaw + 128) shr 8
+                        b = (c298 + 541 * uRaw + 128) shr 8
+                    } else {
+                        r = (c298 + 409 * vRaw + 128) shr 8
+                        g = (c298 - 100 * uRaw - 208 * vRaw + 128) shr 8
+                        b = (c298 + 516 * uRaw + 128) shr 8
+                    }
+                }
+
+                if (r < 0) r = 0 else if (r > 255) r = 255
+                if (g < 0) g = 0 else if (g > 255) g = 255
+                if (b < 0) b = 0 else if (b > 255) b = 255
+                out[rowOut + dx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
         return true
     }
 
-    private fun initCodecAndEglOnThread(): Boolean {
+    private fun applyColorFormat(format: MediaFormat, refW: Int, refH: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            isBt709 = if (format.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                format.getInteger(MediaFormat.KEY_COLOR_STANDARD) == MediaFormat.COLOR_STANDARD_BT709
+            } else {
+                refW >= 720 || refH >= 720
+            }
+            isFullRange = if (format.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                format.getInteger(MediaFormat.KEY_COLOR_RANGE) == MediaFormat.COLOR_RANGE_FULL
+            } else {
+                false
+            }
+        } else {
+            isBt709 = refW >= 720 || refH >= 720
+            isFullRange = false
+        }
+    }
+
+    private fun initCodecOnThread(): Boolean {
         return try {
             val ext = MediaExtractor()
             ext.setDataSource(videoFile.absolutePath)
@@ -421,17 +556,33 @@ class SequentialVideoFrameReader(
 
             extractor = ext
             videoTrackIndex = trackIdx
+            activeMime = mime
+            rawTrackW = rawW
+            rawTrackH = rawH
             videoRotation = rot
             outW = targetW
             outH = targetH
-
-            if (!initOffscreenEglOnThread(targetW, targetH, rot)) {
-                onLog?.invoke("SeqDecode EGL init failed for ${videoFile.name} (${targetW}x${targetH})")
-                return false
-            }
+            applyColorFormat(trackFormat, rawW, rawH)
 
             val dec = MediaCodec.createDecoderByType(mime)
-            dec.configure(trackFormat, decoderSurface, null, 0)
+            val configured = runCatching {
+                trackFormat.setInteger(
+                    MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+                )
+                dec.configure(trackFormat, null, null, 0)
+                true
+            }.getOrElse {
+                val cleanExt = MediaExtractor().apply { setDataSource(videoFile.absolutePath) }
+                val cleanFmt = cleanExt.getTrackFormat(trackIdx)
+                cleanExt.release()
+                dec.configure(cleanFmt, null, null, 0)
+                true
+            }
+            if (!configured) {
+                runCatching { dec.release() }
+                return false
+            }
             dec.start()
             codec = dec
             true
@@ -455,155 +606,6 @@ class SequentialVideoFrameReader(
         } finally {
             runCatching { mmr.release() }
         }
-    }
-
-    private fun initOffscreenEglOnThread(w: Int, h: Int, rot: Int): Boolean {
-        val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-        if (display == EGL14.EGL_NO_DISPLAY) return false
-        val version = IntArray(2)
-        if (!EGL14.eglInitialize(display, version, 0, version, 1)) return false
-
-        val configAttribs = intArrayOf(
-            EGL14.EGL_RED_SIZE, 8,
-            EGL14.EGL_GREEN_SIZE, 8,
-            EGL14.EGL_BLUE_SIZE, 8,
-            EGL14.EGL_ALPHA_SIZE, 8,
-            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
-            EGL14.EGL_NONE
-        )
-        val configs = arrayOfNulls<EGLConfig>(1)
-        val numConfigs = IntArray(1)
-        if (!EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1, numConfigs, 0) || numConfigs[0] <= 0) {
-            return false
-        }
-        val cfg = configs[0] ?: return false
-
-        val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
-        val ctx = EGL14.eglCreateContext(display, cfg, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
-        if (ctx == null || ctx == EGL14.EGL_NO_CONTEXT) return false
-
-        val surfAttribs = intArrayOf(
-            EGL14.EGL_WIDTH, w,
-            EGL14.EGL_HEIGHT, h,
-            EGL14.EGL_NONE
-        )
-        val surf = EGL14.eglCreatePbufferSurface(display, cfg, surfAttribs, 0)
-        if (surf == null || surf == EGL14.EGL_NO_SURFACE) return false
-
-        if (!EGL14.eglMakeCurrent(display, surf, surf, ctx)) return false
-
-        eglDisplay = display
-        eglContext = ctx
-        eglSurface = surf
-
-        GLES20.glPixelStorei(GLES20.GL_PACK_ALIGNMENT, 1)
-
-        val texIds = IntArray(1)
-        GLES20.glGenTextures(1, texIds, 0)
-        oesTexId = texIds[0]
-        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-
-        val st = SurfaceTexture(oesTexId)
-        st.setOnFrameAvailableListener({
-            synchronized(frameSync) {
-                frameAvailable = true
-                frameSync.notifyAll()
-            }
-        }, callbackHandler)
-        surfaceTexture = st
-        decoderSurface = Surface(st)
-
-        val prog = buildOesProgram()
-        if (prog == 0) return false
-        glProgram = prog
-        aPosLoc = GLES20.glGetAttribLocation(prog, "aPosition")
-        aTexLoc = GLES20.glGetAttribLocation(prog, "aTexCoord")
-        uStMatrixLoc = GLES20.glGetUniformLocation(prog, "uSTMatrix")
-
-        // Triangle strip vertices (BL, BR, TL, TR in GL space -> corresponds to Bitmap TL, TR, BL, BR after glReadPixels)
-        val verts = floatArrayOf(
-            -1f, -1f,
-            1f, -1f,
-            -1f, 1f,
-            1f, 1f
-        )
-        vertexBuf = ByteBuffer.allocateDirect(verts.size * 4)
-            .order(ByteOrder.nativeOrder())
-            .asFloatBuffer()
-            .apply { put(verts); position(0) }
-
-        val uvs = when (rot) {
-            90 -> floatArrayOf(0f, 0f, 0f, 1f, 1f, 0f, 1f, 1f)
-            180 -> floatArrayOf(1f, 0f, 0f, 0f, 1f, 1f, 0f, 1f)
-            270 -> floatArrayOf(1f, 1f, 1f, 0f, 0f, 1f, 0f, 0f)
-            else -> floatArrayOf(0f, 1f, 1f, 1f, 0f, 0f, 1f, 0f)
-        }
-        texCoordBuf = ByteBuffer.allocateDirect(uvs.size * 4)
-            .order(ByteOrder.nativeOrder())
-            .asFloatBuffer()
-            .apply { put(uvs); position(0) }
-
-        readbackBuffer = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.LITTLE_ENDIAN)
-        return true
-    }
-
-    private fun buildOesProgram(): Int {
-        val vsSrc = """
-            attribute vec4 aPosition;
-            attribute vec4 aTexCoord;
-            uniform mat4 uSTMatrix;
-            varying vec2 vTexCoord;
-            void main() {
-                gl_Position = aPosition;
-                vTexCoord = (uSTMatrix * aTexCoord).xy;
-            }
-        """.trimIndent()
-
-        val fsSrc = """
-            #extension GL_OES_EGL_image_external : require
-            precision mediump float;
-            varying vec2 vTexCoord;
-            uniform samplerExternalOES sTexture;
-            void main() {
-                gl_FragColor = texture2D(sTexture, vTexCoord);
-            }
-        """.trimIndent()
-
-        val vs = compileShader(GLES20.GL_VERTEX_SHADER, vsSrc)
-        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fsSrc)
-        if (vs == 0 || fs == 0) return 0
-
-        val prog = GLES20.glCreateProgram()
-        GLES20.glAttachShader(prog, vs)
-        GLES20.glAttachShader(prog, fs)
-        GLES20.glLinkProgram(prog)
-        val linkStatus = IntArray(1)
-        GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS, linkStatus, 0)
-        GLES20.glDeleteShader(vs)
-        GLES20.glDeleteShader(fs)
-        if (linkStatus[0] == 0) {
-            GLES20.glDeleteProgram(prog)
-            return 0
-        }
-        return prog
-    }
-
-    private fun compileShader(type: Int, src: String): Int {
-        val shader = GLES20.glCreateShader(type)
-        GLES20.glShaderSource(shader, src)
-        GLES20.glCompileShader(shader)
-        val status = IntArray(1)
-        GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
-        if (status[0] == 0) {
-            GLES20.glDeleteShader(shader)
-            return 0
-        }
-        return shader
     }
 
     private fun readWithFallbackRetriever(clamped: Float): Bitmap? {
@@ -656,74 +658,45 @@ class SequentialVideoFrameReader(
         return scaled
     }
 
-    private fun releaseCodecAndEglOnThread() {
+    private fun releaseCodecOnThread() {
         runCatching { codec?.stop() }
         runCatching { codec?.release() }
         codec = null
         runCatching { extractor?.release() }
         extractor = null
-        runCatching { decoderSurface?.release() }
-        decoderSurface = null
-        runCatching { surfaceTexture?.release() }
-        surfaceTexture = null
-
-        if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
-            runCatching {
-                EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-            }
-            if (glProgram != 0) {
-                runCatching { GLES20.glDeleteProgram(glProgram) }
-                glProgram = 0
-            }
-            if (oesTexId != 0) {
-                runCatching { GLES20.glDeleteTextures(1, intArrayOf(oesTexId), 0) }
-                oesTexId = 0
-            }
-            if (eglSurface != EGL14.EGL_NO_SURFACE) {
-                runCatching { EGL14.eglDestroySurface(eglDisplay, eglSurface) }
-                eglSurface = EGL14.EGL_NO_SURFACE
-            }
-            if (eglContext != EGL14.EGL_NO_CONTEXT) {
-                runCatching { EGL14.eglDestroyContext(eglDisplay, eglContext) }
-                eglContext = EGL14.EGL_NO_CONTEXT
-            }
-            runCatching { EGL14.eglTerminate(eglDisplay) }
-            eglDisplay = EGL14.EGL_NO_DISPLAY
-        }
-        readbackBuffer = null
-        vertexBuf = null
-        texCoordBuf = null
         currentFramePtsUs = -1L
+        inputEos = false
+        outputEos = false
     }
 
     fun release() {
         isReleased = true
-        synchronized(frameSync) {
-            frameSync.notifyAll()
-        }
         val handler = decodeHandler
         if (handler != null && Thread.currentThread() !== decodeThread) {
             val latch = CountDownLatch(1)
             val posted = handler.post {
-                releaseCodecAndEglOnThread()
+                releaseCodecOnThread()
                 latch.countDown()
             }
             if (posted) {
                 runCatching { latch.await(500L, TimeUnit.MILLISECONDS) }
             }
         } else {
-            releaseCodecAndEglOnThread()
+            releaseCodecOnThread()
         }
 
         synchronized(cacheLock) {
             runCatching { decodeThread?.quitSafely() }
             decodeThread = null
             decodeHandler = null
-            runCatching { callbackThread?.quitSafely() }
-            callbackThread = null
-            callbackHandler = null
             runCatching { fallbackRetriever?.release() }
             fallbackRetriever = null
+            yBytes = null
+            uBytes = null
+            vBytes = null
+            argbOut = null
+            xMap = null
+            yMap = null
             if (lastBitmap?.isRecycled == false) {
                 lastBitmap?.recycle()
             }
