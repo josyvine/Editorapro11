@@ -40,7 +40,8 @@ import kotlin.math.roundToInt
 class SequentialVideoFrameReader(
     private val videoFile: File,
     private val durationSec: Float,
-    private val maxEdge: Int = 1080
+    private val maxEdge: Int = 1080,
+    private val onLog: ((String) -> Unit)? = null
 ) {
     private val cacheLock = Any()
     private val frameSync = Object()
@@ -54,10 +55,11 @@ class SequentialVideoFrameReader(
     @Volatile
     private var frameAvailable: Boolean = false
 
+    private var consecutiveHwFailures: Int = 0
     private var lastTimeSec: Float = -1f
     private var lastBitmap: Bitmap? = null
 
-    // Dedicated high-priority threads for thread-affine EGLContext + MediaCodec and SurfaceTexture callback
+    // Dedicated threads for thread-affine EGLContext + MediaCodec and SurfaceTexture callback
     private var decodeThread: HandlerThread? = null
     private var decodeHandler: Handler? = null
     private var callbackThread: HandlerThread? = null
@@ -90,7 +92,7 @@ class SequentialVideoFrameReader(
     private var readbackBuffer: ByteBuffer? = null
     private val stMatrix = FloatArray(16)
 
-    // Fallback retriever (used only if hardware MediaCodec initialization fails)
+    // Fallback retriever (used only if hardware MediaCodec initialization fails or repeatedly fails)
     private var fallbackRetriever: MediaMetadataRetriever? = null
 
     /**
@@ -107,21 +109,13 @@ class SequentialVideoFrameReader(
         synchronized(cacheLock) {
             val cached = lastBitmap
             if (cached != null && !cached.isRecycled && lastTimeSec >= 0f && abs(clamped - lastTimeSec) <= 0.016f) {
-                return cached.copy(Bitmap.Config.ARGB_8888, false)
+                return cached.copy(Bitmap.Config.ARGB_8888, true)
             }
         }
 
         if (!codecUnavailable) {
-            val hwBmp = readWithHardwareCodec(targetUs)
+            val hwBmp = readWithHardwareCodec(targetUs, clamped)
             if (hwBmp != null) {
-                synchronized(cacheLock) {
-                    val prev = lastBitmap
-                    lastBitmap = hwBmp.copy(Bitmap.Config.ARGB_8888, false)
-                    lastTimeSec = clamped
-                    if (prev != null && prev !== lastBitmap && !prev.isRecycled) {
-                        prev.recycle()
-                    }
-                }
                 return hwBmp
             }
         }
@@ -129,29 +123,58 @@ class SequentialVideoFrameReader(
         return readWithFallbackRetriever(clamped)
     }
 
-    private fun readWithHardwareCodec(targetUs: Long): Bitmap? {
+    private fun recordHwFailure(reason: String, forceDisable: Boolean = false) {
+        if (forceDisable) {
+            codecUnavailable = true
+            onLog?.invoke("SeqDecode disabled permanently (${videoFile.name}): $reason — using MediaMetadataRetriever fallback.")
+            return
+        }
+        consecutiveHwFailures++
+        if (consecutiveHwFailures >= MAX_CONSECUTIVE_HW_FAILURES) {
+            codecUnavailable = true
+            onLog?.invoke("SeqDecode disabled after $consecutiveHwFailures consecutive failures (${videoFile.name}): $reason — using MediaMetadataRetriever fallback.")
+        } else {
+            onLog?.invoke("SeqDecode transient retry $consecutiveHwFailures/$MAX_CONSECUTIVE_HW_FAILURES (${videoFile.name}): $reason")
+        }
+    }
+
+    private fun storeLastBitmapFromBuffer(buf: ByteBuffer, clampedSec: Float, w: Int, h: Int) {
+        synchronized(cacheLock) {
+            var reusable = lastBitmap
+            if (reusable == null || reusable.isRecycled || !reusable.isMutable || reusable.width != w || reusable.height != h) {
+                if (reusable != null && !reusable.isRecycled) reusable.recycle()
+                reusable = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                lastBitmap = reusable
+            }
+            buf.rewind()
+            reusable.copyPixelsFromBuffer(buf)
+            lastTimeSec = clampedSec
+        }
+    }
+
+    private fun readWithHardwareCodec(targetUs: Long, clampedSec: Float): Bitmap? {
         val handler = ensureDecodeThreads() ?: return null
         if (Thread.currentThread() === decodeThread) {
-            return decodeFrameOnThread(targetUs)
+            return decodeFrameOnThread(targetUs, clampedSec)
         }
         val resultRef = AtomicReference<Bitmap?>(null)
         val latch = CountDownLatch(1)
         val posted = handler.post {
             try {
                 if (!isReleased) {
-                    resultRef.set(decodeFrameOnThread(targetUs))
+                    resultRef.set(decodeFrameOnThread(targetUs, clampedSec))
                 }
-            } catch (_: Throwable) {
-                codecUnavailable = true
+            } catch (err: Throwable) {
+                recordHwFailure("exception: ${err.message ?: err::class.java.simpleName}")
                 releaseCodecAndEglOnThread()
             } finally {
                 latch.countDown()
             }
         }
         if (!posted) return null
-        val completed = runCatching { latch.await(5L, TimeUnit.SECONDS) }.getOrDefault(false)
+        val completed = runCatching { latch.await(10L, TimeUnit.SECONDS) }.getOrDefault(false)
         if (!completed) {
-            codecUnavailable = true
+            recordHwFailure("decode latch timeout (>10s)")
             return null
         }
         return resultRef.get()
@@ -161,11 +184,11 @@ class SequentialVideoFrameReader(
         synchronized(cacheLock) {
             if (isReleased) return null
             if (decodeHandler != null && callbackHandler != null) return decodeHandler
-            val cbThread = HandlerThread("Editora-STCallback", Process.THREAD_PRIORITY_DISPLAY).apply {
+            val cbThread = HandlerThread("Editora-STCallback", Process.THREAD_PRIORITY_DEFAULT).apply {
                 isDaemon = true
                 start()
             }
-            val decThread = HandlerThread("Editora-SeqDecode", Process.THREAD_PRIORITY_DISPLAY).apply {
+            val decThread = HandlerThread("Editora-SeqDecode", Process.THREAD_PRIORITY_DEFAULT).apply {
                 isDaemon = true
                 start()
             }
@@ -177,10 +200,10 @@ class SequentialVideoFrameReader(
         }
     }
 
-    private fun decodeFrameOnThread(targetUs: Long): Bitmap? {
+    private fun decodeFrameOnThread(targetUs: Long, clampedSec: Float): Bitmap? {
         if (isReleased) return null
         if (codec == null && !initCodecAndEglOnThread()) {
-            codecUnavailable = true
+            recordHwFailure("codec/EGL init failed", forceDisable = true)
             releaseCodecAndEglOnThread()
             return null
         }
@@ -188,14 +211,14 @@ class SequentialVideoFrameReader(
         val ext = extractor ?: return null
         val dec = codec ?: return null
 
-        // Seek only on first access, backward jump, or very large forward jump (> 10s)
+        // Seek only on first access, backward jump, or forward jump > 1.5s
         val needSeek = currentFramePtsUs < 0L ||
             targetUs < currentFramePtsUs - 50_000L ||
-            (targetUs - currentFramePtsUs) > 10_000_000L
+            (targetUs - currentFramePtsUs) > 1_500_000L
 
         if (needSeek) {
-            runCatching { dec.flush() }.onFailure {
-                codecUnavailable = true
+            runCatching { dec.flush() }.onFailure { err ->
+                recordHwFailure("flush failed: ${err.message}")
                 releaseCodecAndEglOnThread()
                 return null
             }
@@ -212,11 +235,11 @@ class SequentialVideoFrameReader(
         val info = MediaCodec.BufferInfo()
         var renderedThisCall = false
         val decodeStartMs = SystemClock.elapsedRealtime()
-        val deadlineMs = if (needSeek) 4200L else 1500L
+        val deadlineMs = if (needSeek) 8000L else 6000L
 
         while (!isReleased && currentFramePtsUs < targetUs - toleranceUs && !outputEos) {
             if (SystemClock.elapsedRealtime() - decodeStartMs > deadlineMs) {
-                codecUnavailable = true
+                recordHwFailure("decode deadline exceeded (${deadlineMs}ms, needSeek=$needSeek)")
                 releaseCodecAndEglOnThread()
                 return null
             }
@@ -260,7 +283,7 @@ class SequentialVideoFrameReader(
                         }
                         dec.releaseOutputBuffer(outIdx, true)
                         if (!awaitAndDrawSurfaceToBuffer()) {
-                            codecUnavailable = true
+                            recordHwFailure("SurfaceTexture wait timed out (>1500ms)")
                             releaseCodecAndEglOnThread()
                             return null
                         }
@@ -288,6 +311,8 @@ class SequentialVideoFrameReader(
             buf.rewind()
             val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
             bmp.copyPixelsFromBuffer(buf)
+            storeLastBitmapFromBuffer(buf, clampedSec, outW, outH)
+            consecutiveHwFailures = 0
             return bmp
         }
 
@@ -295,11 +320,13 @@ class SequentialVideoFrameReader(
         synchronized(cacheLock) {
             val prev = lastBitmap
             if (prev != null && !prev.isRecycled && currentFramePtsUs >= 0L) {
-                return prev.copy(Bitmap.Config.ARGB_8888, false)
+                lastTimeSec = clampedSec
+                consecutiveHwFailures = 0
+                return prev.copy(Bitmap.Config.ARGB_8888, true)
             }
         }
 
-        codecUnavailable = true
+        recordHwFailure("no frame rendered for targetUs=$targetUs")
         releaseCodecAndEglOnThread()
         return null
     }
@@ -308,9 +335,9 @@ class SequentialVideoFrameReader(
         val st = surfaceTexture ?: return false
         synchronized(frameSync) {
             var waited = 0L
-            while (!frameAvailable && !isReleased && waited < 350L) {
+            while (!frameAvailable && !isReleased && waited < 1500L) {
                 val start = System.nanoTime()
-                runCatching { frameSync.wait(350L - waited) }
+                runCatching { frameSync.wait(1500L - waited) }
                 waited += max(1L, (System.nanoTime() - start) / 1_000_000L)
             }
             if (!frameAvailable || isReleased) return false
@@ -346,13 +373,12 @@ class SequentialVideoFrameReader(
 
         val buf = readbackBuffer ?: return false
         buf.rewind()
-        GLES20.glPixelStorei(GLES20.GL_PACK_ALIGNMENT, 1)
         GLES20.glReadPixels(0, 0, outW, outH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
         return true
     }
 
     private fun initCodecAndEglOnThread(): Boolean {
-        return runCatching {
+        return try {
             val ext = MediaExtractor()
             ext.setDataSource(videoFile.absolutePath)
             var trackIdx = -1
@@ -368,12 +394,14 @@ class SequentialVideoFrameReader(
             }
             if (trackIdx < 0 || trackFormat == null) {
                 ext.release()
+                onLog?.invoke("SeqDecode init failed: no video track in ${videoFile.name}")
                 return false
             }
             ext.selectTrack(trackIdx)
 
             val mime = trackFormat.getString(MediaFormat.KEY_MIME) ?: run {
                 ext.release()
+                onLog?.invoke("SeqDecode init failed: missing MIME in ${videoFile.name}")
                 return false
             }
             val rawW = if (trackFormat.containsKey(MediaFormat.KEY_WIDTH)) {
@@ -398,32 +426,19 @@ class SequentialVideoFrameReader(
             outH = targetH
 
             if (!initOffscreenEglOnThread(targetW, targetH, rot)) {
+                onLog?.invoke("SeqDecode EGL init failed for ${videoFile.name} (${targetW}x${targetH})")
                 return false
             }
 
             val dec = MediaCodec.createDecoderByType(mime)
-            val configured = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                runCatching {
-                    trackFormat.setInteger(MediaFormat.KEY_PRIORITY, 0)
-                    dec.configure(trackFormat, decoderSurface, null, 0)
-                    true
-                }.getOrElse {
-                    // Retry without KEY_PRIORITY if vendor decoder rejects optional priority key
-                    val cleanExt = MediaExtractor().apply { setDataSource(videoFile.absolutePath) }
-                    val cleanFmt = cleanExt.getTrackFormat(trackIdx)
-                    cleanExt.release()
-                    dec.configure(cleanFmt, decoderSurface, null, 0)
-                    true
-                }
-            } else {
-                dec.configure(trackFormat, decoderSurface, null, 0)
-                true
-            }
-            if (!configured) return false
+            dec.configure(trackFormat, decoderSurface, null, 0)
             dec.start()
             codec = dec
             true
-        }.getOrDefault(false)
+        } catch (err: Throwable) {
+            onLog?.invoke("SeqDecode init error (${videoFile.name}): ${err.message ?: err::class.java.simpleName}")
+            false
+        }
     }
 
     private fun resolveVideoRotation(format: MediaFormat): Int {
@@ -481,6 +496,8 @@ class SequentialVideoFrameReader(
         eglDisplay = display
         eglContext = ctx
         eglSurface = surf
+
+        GLES20.glPixelStorei(GLES20.GL_PACK_ALIGNMENT, 1)
 
         val texIds = IntArray(1)
         GLES20.glGenTextures(1, texIds, 0)
@@ -630,7 +647,7 @@ class SequentialVideoFrameReader(
 
         synchronized(cacheLock) {
             val prev = lastBitmap
-            lastBitmap = scaled.copy(Bitmap.Config.ARGB_8888, false)
+            lastBitmap = scaled.copy(Bitmap.Config.ARGB_8888, true)
             lastTimeSec = clamped
             if (prev != null && prev !== lastBitmap && !prev.isRecycled) {
                 prev.recycle()
@@ -712,5 +729,9 @@ class SequentialVideoFrameReader(
             }
             lastBitmap = null
         }
+    }
+
+    companion object {
+        private const val MAX_CONSECUTIVE_HW_FAILURES = 3
     }
 }
