@@ -14,7 +14,6 @@ import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
-import android.os.Process
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.view.Surface
@@ -44,8 +43,7 @@ data class ExportResult(
 /**
  * Deterministic frame-by-frame Hardware Video Encoder (H.264/AVC via GPU Surface input
  * with automatic YUV420Flexible Image/I420 fallback) and Hardware AAC Audio Encoder muxed via MediaMuxer.
- * Hardened for immediate cooperative cancellation when stopped from notification controls
- * and elevated priority execution to prevent background throttling.
+ * Hardened for immediate cooperative cancellation when stopped from notification controls.
  */
 class VideoExporter(private val context: Context) {
 
@@ -64,11 +62,6 @@ class VideoExporter(private val context: Context) {
         onFrameProgress: ((frameIndex: Int, totalFrames: Int, etaSec: Long) -> Unit)? = null,
         includeWatermark: Boolean = false
     ): ExportResult = withContext(Dispatchers.Default) {
-        val originalThreadPriority = Process.getThreadPriority(Process.myTid())
-        runCatching {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
-        }
-
         val outW = (width and 1.inv()).coerceAtLeast(16)
         val outH = (height and 1.inv()).coerceAtLeast(16)
         val safeFps = fps.coerceIn(2, 60)
@@ -89,6 +82,7 @@ class VideoExporter(private val context: Context) {
 
         var watermarkBuffer: Bitmap? = null
         var watermarkCanvas: Canvas? = null
+        var lastWatermarkTarget: Bitmap? = null
         val watermarkCopyPaint = if (includeWatermark) {
             Paint(Paint.FILTER_BITMAP_FLAG).apply {
                 xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
@@ -197,11 +191,13 @@ class VideoExporter(private val context: Context) {
                 }
             }
 
+            val videoDrainInfo = MediaCodec.BufferInfo()
+            val audioDrainInfo = MediaCodec.BufferInfo()
+
             fun drainVideo(endOfStream: Boolean): Boolean {
                 val enc = videoEncoder ?: return true
-                val info = MediaCodec.BufferInfo()
                 while (true) {
-                    val outIdx = enc.dequeueOutputBuffer(info, if (endOfStream) 10_000 else 0)
+                    val outIdx = enc.dequeueOutputBuffer(videoDrainInfo, if (endOfStream) 10_000 else 0)
                     when {
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             pendingVideoFormat = enc.outputFormat
@@ -210,25 +206,25 @@ class VideoExporter(private val context: Context) {
                         }
                         outIdx >= 0 -> {
                             val encoded = enc.getOutputBuffer(outIdx)
-                            if (encoded != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                                encoded.position(info.offset)
-                                encoded.limit(info.offset + info.size)
+                            if (encoded != null && videoDrainInfo.size > 0 && (videoDrainInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                                encoded.position(videoDrainInfo.offset)
+                                encoded.limit(videoDrainInfo.offset + videoDrainInfo.size)
                                 if (muxerStarted && videoTrackIdx >= 0) {
                                     flushQueuedSamples()
-                                    muxer.writeSampleData(videoTrackIdx, encoded, info)
+                                    muxer.writeSampleData(videoTrackIdx, encoded, videoDrainInfo)
                                 } else {
-                                    val copy = ByteBuffer.allocate(info.size).apply {
+                                    val copy = ByteBuffer.allocate(videoDrainInfo.size).apply {
                                         put(encoded)
                                         flip()
                                     }
                                     val copyInfo = MediaCodec.BufferInfo().apply {
-                                        set(0, info.size, info.presentationTimeUs, info.flags)
+                                        set(0, videoDrainInfo.size, videoDrainInfo.presentationTimeUs, videoDrainInfo.flags)
                                     }
                                     queuedVideoSamples.add(copy to copyInfo)
                                 }
                             }
                             enc.releaseOutputBuffer(outIdx, false)
-                            if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            if ((videoDrainInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                                 return true
                             }
                         }
@@ -240,9 +236,8 @@ class VideoExporter(private val context: Context) {
 
             fun drainAudio(endOfStream: Boolean): Boolean {
                 val enc = audioEncoder ?: return true
-                val info = MediaCodec.BufferInfo()
                 while (true) {
-                    val outIdx = enc.dequeueOutputBuffer(info, if (endOfStream) 10_000 else 0)
+                    val outIdx = enc.dequeueOutputBuffer(audioDrainInfo, if (endOfStream) 10_000 else 0)
                     when {
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             pendingAudioFormat = enc.outputFormat
@@ -251,25 +246,25 @@ class VideoExporter(private val context: Context) {
                         }
                         outIdx >= 0 -> {
                             val encoded = enc.getOutputBuffer(outIdx)
-                            if (encoded != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                                encoded.position(info.offset)
-                                encoded.limit(info.offset + info.size)
+                            if (encoded != null && audioDrainInfo.size > 0 && (audioDrainInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                                encoded.position(audioDrainInfo.offset)
+                                encoded.limit(audioDrainInfo.offset + audioDrainInfo.size)
                                 if (muxerStarted && audioTrackIdx >= 0) {
                                     flushQueuedSamples()
-                                    muxer.writeSampleData(audioTrackIdx, encoded, info)
+                                    muxer.writeSampleData(audioTrackIdx, encoded, audioDrainInfo)
                                 } else {
-                                    val copy = ByteBuffer.allocate(info.size).apply {
+                                    val copy = ByteBuffer.allocate(audioDrainInfo.size).apply {
                                         put(encoded)
                                         flip()
                                     }
                                     val copyInfo = MediaCodec.BufferInfo().apply {
-                                        set(0, info.size, info.presentationTimeUs, info.flags)
+                                        set(0, audioDrainInfo.size, audioDrainInfo.presentationTimeUs, audioDrainInfo.flags)
                                     }
                                     queuedAudioSamples.add(copy to copyInfo)
                                 }
                             }
                             enc.releaseOutputBuffer(outIdx, false)
-                            if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            if ((audioDrainInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                                 return true
                             }
                         }
@@ -334,6 +329,9 @@ class VideoExporter(private val context: Context) {
             val loopStartMs = SystemClock.elapsedRealtime()
             var lastProgressEmitMs = 0L
             val argbPixels = if (surfaceBridge == null) IntArray(outW * outH) else null
+            val i420Y = if (surfaceBridge == null) ByteArray(outW * outH) else null
+            val i420U = if (surfaceBridge == null) ByteArray((outW * outH) / 4) else null
+            val i420V = if (surfaceBridge == null) ByteArray((outW * outH) / 4) else null
 
             for (f in 0 until totalFrames) {
                 coroutineContext.ensureActive()
@@ -342,17 +340,32 @@ class VideoExporter(private val context: Context) {
                 coroutineContext.ensureActive()
 
                 val frameToEncode = if (includeWatermark) {
-                    val buf = watermarkBuffer?.takeIf {
-                        !it.isRecycled && it.width == rawBmp.width && it.height == rawBmp.height
-                    } ?: Bitmap.createBitmap(rawBmp.width, rawBmp.height, Bitmap.Config.ARGB_8888).also { created ->
-                        watermarkBuffer?.let { if (!it.isRecycled) it.recycle() }
-                        watermarkBuffer = created
-                        watermarkCanvas = Canvas(created)
+                    if (rawBmp.isMutable && rawBmp.config == Bitmap.Config.ARGB_8888) {
+                        // Draw corner watermark directly on mutable render buffer (avoids full-frame CPU copy)
+                        val canvas = if (lastWatermarkTarget === rawBmp && watermarkCanvas != null) {
+                            watermarkCanvas!!
+                        } else {
+                            lastWatermarkTarget = rawBmp
+                            Canvas(rawBmp).also { watermarkCanvas = it }
+                        }
+                        canvas.save()
+                        WatermarkOverlayHelper.drawWatermark(canvas, rawBmp.width, rawBmp.height, context)
+                        canvas.restore()
+                        rawBmp
+                    } else {
+                        val buf = watermarkBuffer?.takeIf {
+                            !it.isRecycled && it.width == rawBmp.width && it.height == rawBmp.height
+                        } ?: Bitmap.createBitmap(rawBmp.width, rawBmp.height, Bitmap.Config.ARGB_8888).also { created ->
+                            watermarkBuffer?.let { if (!it.isRecycled) it.recycle() }
+                            watermarkBuffer = created
+                            watermarkCanvas = Canvas(created)
+                            lastWatermarkTarget = created
+                        }
+                        val canvas = watermarkCanvas!!
+                        canvas.drawBitmap(rawBmp, 0f, 0f, watermarkCopyPaint)
+                        WatermarkOverlayHelper.drawWatermark(canvas, buf.width, buf.height, context)
+                        buf
                     }
-                    val canvas = watermarkCanvas!!
-                    canvas.drawBitmap(rawBmp, 0f, 0f, watermarkCopyPaint)
-                    WatermarkOverlayHelper.drawWatermark(canvas, buf.width, buf.height, context)
-                    buf
                 } else {
                     rawBmp
                 }
@@ -383,7 +396,7 @@ class VideoExporter(private val context: Context) {
                                 outW * outH * 3 / 2
                             } else {
                                 val buf = videoEncoder.getInputBuffer(inIdx)!!
-                                writeArgbToI420Buffer(pixels, outW, outH, buf)
+                                writeArgbToI420Buffer(pixels, outW, outH, buf, i420Y!!, i420U!!, i420V!!)
                             }
                             videoEncoder.queueInputBuffer(inIdx, 0, bytesWritten, ptsUs, 0)
                             submitted = true
@@ -443,9 +456,7 @@ class VideoExporter(private val context: Context) {
             runCatching { if (outFile.exists()) outFile.delete() }
             throw t
         } finally {
-            runCatching {
-                Process.setThreadPriority(originalThreadPriority)
-            }
+            lastWatermarkTarget = null
             runCatching {
                 watermarkBuffer?.let { if (!it.isRecycled) it.recycle() }
                 watermarkBuffer = null
@@ -576,22 +587,28 @@ class VideoExporter(private val context: Context) {
         image.close()
     }
 
-    private fun writeArgbToI420Buffer(argb: IntArray, w: Int, h: Int, buf: ByteBuffer): Int {
+    private fun writeArgbToI420Buffer(
+        argb: IntArray,
+        w: Int,
+        h: Int,
+        buf: ByteBuffer,
+        yArr: ByteArray,
+        uArr: ByteArray,
+        vArr: ByteArray
+    ): Int {
         buf.clear()
         val ySize = w * h
         val uvSize = ySize / 4
-        val yArr = ByteArray(ySize)
-        val uArr = ByteArray(uvSize)
-        val vArr = ByteArray(uvSize)
         var uvIdx = 0
 
         for (y in 0 until h) {
+            val rowOff = y * w
             for (x in 0 until w) {
-                val px = argb[y * w + x]
+                val px = argb[rowOff + x]
                 val r = (px shr 16) and 0xFF
                 val g = (px shr 8) and 0xFF
                 val b = px and 0xFF
-                yArr[y * w + x] = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).coerceIn(0, 255).toByte()
+                yArr[rowOff + x] = (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).coerceIn(0, 255).toByte()
                 if ((y and 1) == 0 && (x and 1) == 0 && uvIdx < uvSize) {
                     uArr[uvIdx] = (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).coerceIn(0, 255).toByte()
                     vArr[uvIdx] = (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).coerceIn(0, 255).toByte()
@@ -599,9 +616,9 @@ class VideoExporter(private val context: Context) {
                 }
             }
         }
-        buf.put(yArr)
-        buf.put(uArr)
-        buf.put(vArr)
+        buf.put(yArr, 0, ySize)
+        buf.put(uArr, 0, uvSize)
+        buf.put(vArr, 0, uvSize)
         return ySize + uvSize * 2
     }
 }
