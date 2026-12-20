@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
@@ -23,10 +24,10 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * True sequential hardware video frame decoder backed by MediaExtractor + MediaCodec (COLOR_FormatYUV420Flexible).
- * Uses direct getOutputImage() YUV_420_888 ByteBuffer readout instead of SurfaceTexture/EGL/onFrameAvailable,
- * eliminating SurfaceTexture timeouts and glReadPixels stalls across all Android SoCs and DASH streams.
- * Automatically falls back to MediaMetadataRetriever only if MediaCodec itself cannot decode the stream.
+ * True sequential video frame decoder backed by MediaExtractor + MediaCodec (COLOR_FormatYUV420Flexible).
+ * Tier 1: Hardware MediaCodec -> Tier 2: Sequential Software MediaCodec (c2.android / OMX.google)
+ * -> Tier 3: MediaMetadataRetriever (last resort only).
+ * Avoids SurfaceTexture/EGL timeouts, premature flush() bugs, and unpaced EOS blasts on Kirin/Android 10.
  */
 class SequentialVideoFrameReader(
     private val videoFile: File,
@@ -42,8 +43,11 @@ class SequentialVideoFrameReader(
     @Volatile
     private var codecUnavailable: Boolean = false
 
+    private var useSoftwareDecoder: Boolean = false
+    private var activeCodecName: String = ""
+    private var codecHasFedData: Boolean = false
     private var consecutiveHwFailures: Int = 0
-    private var loggedHwActive: Boolean = false
+    private var loggedActiveCodec: String = ""
     private var lastTimeSec: Float = -1f
     private var lastBitmap: Bitmap? = null
 
@@ -51,7 +55,7 @@ class SequentialVideoFrameReader(
     private var decodeThread: HandlerThread? = null
     private var decodeHandler: Handler? = null
 
-    // Hardware sequential decoder state (accessed strictly on decodeThread)
+    // Sequential decoder state (accessed strictly on decodeThread)
     private var extractor: MediaExtractor? = null
     private var codec: MediaCodec? = null
     private var activeMime: String = ""
@@ -80,7 +84,7 @@ class SequentialVideoFrameReader(
     private var cachedMapOutH: Int = 0
     private var cachedMapRot: Int = -1
 
-    // Fallback retriever (used only if hardware MediaCodec initialization fails or repeatedly fails)
+    // Last-resort fallback retriever (used only if both hardware & software MediaCodec fail)
     private var fallbackRetriever: MediaMetadataRetriever? = null
 
     /**
@@ -102,27 +106,40 @@ class SequentialVideoFrameReader(
         }
 
         if (!codecUnavailable) {
-            val hwBmp = readWithHardwareCodec(targetUs, clamped)
-            if (hwBmp != null) {
-                return hwBmp
+            val decodedBmp = readWithMediaCodec(targetUs, clamped)
+            if (decodedBmp != null) {
+                return decodedBmp
             }
         }
 
         return readWithFallbackRetriever(clamped)
     }
 
-    private fun recordHwFailure(reason: String, forceDisable: Boolean = false) {
+    private fun recordCodecFailure(reason: String, switchToSwImmediately: Boolean = false, forceDisable: Boolean = false) {
         if (forceDisable) {
             codecUnavailable = true
             onLog?.invoke("SeqDecode disabled permanently (${videoFile.name}): $reason — using MediaMetadataRetriever fallback.")
             return
         }
+        if (!useSoftwareDecoder && switchToSwImmediately) {
+            useSoftwareDecoder = true
+            consecutiveHwFailures = 0
+            loggedActiveCodec = ""
+            onLog?.invoke("SeqDecode HW decoder dropped stream (${videoFile.name}): $reason — switching to sequential software MediaCodec.")
+            return
+        }
         consecutiveHwFailures++
-        if (consecutiveHwFailures >= MAX_CONSECUTIVE_HW_FAILURES) {
+        if (!useSoftwareDecoder && consecutiveHwFailures >= MAX_CONSECUTIVE_HW_FAILURES) {
+            useSoftwareDecoder = true
+            consecutiveHwFailures = 0
+            loggedActiveCodec = ""
+            onLog?.invoke("SeqDecode HW failed ${MAX_CONSECUTIVE_HW_FAILURES}x (${videoFile.name}): $reason — switching to sequential software MediaCodec.")
+        } else if (useSoftwareDecoder && consecutiveHwFailures >= MAX_CONSECUTIVE_SW_FAILURES) {
             codecUnavailable = true
-            onLog?.invoke("SeqDecode disabled after $consecutiveHwFailures consecutive failures (${videoFile.name}): $reason — using MediaMetadataRetriever fallback.")
+            onLog?.invoke("SeqDecode SW disabled after $consecutiveHwFailures consecutive failures (${videoFile.name}): $reason — using MediaMetadataRetriever fallback.")
         } else {
-            onLog?.invoke("SeqDecode transient retry $consecutiveHwFailures/$MAX_CONSECUTIVE_HW_FAILURES (${videoFile.name}): $reason")
+            val tier = if (useSoftwareDecoder) "SW" else "HW"
+            onLog?.invoke("SeqDecode $tier transient retry $consecutiveHwFailures (${videoFile.name}): $reason")
         }
     }
 
@@ -142,7 +159,7 @@ class SequentialVideoFrameReader(
         return outBmp
     }
 
-    private fun readWithHardwareCodec(targetUs: Long, clampedSec: Float): Bitmap? {
+    private fun readWithMediaCodec(targetUs: Long, clampedSec: Float): Bitmap? {
         val handler = ensureDecodeThread() ?: return null
         if (Thread.currentThread() === decodeThread) {
             return decodeFrameOnThread(targetUs, clampedSec)
@@ -155,7 +172,7 @@ class SequentialVideoFrameReader(
                     resultRef.set(decodeFrameOnThread(targetUs, clampedSec))
                 }
             } catch (err: Throwable) {
-                recordHwFailure("exception: ${err.message ?: err::class.java.simpleName}")
+                recordCodecFailure("exception: ${err.message ?: err::class.java.simpleName}")
                 releaseCodecOnThread()
             } finally {
                 latch.countDown()
@@ -164,7 +181,7 @@ class SequentialVideoFrameReader(
         if (!posted) return null
         val completed = runCatching { latch.await(10L, TimeUnit.SECONDS) }.getOrDefault(false)
         if (!completed) {
-            recordHwFailure("decode latch timeout (>10s)")
+            recordCodecFailure("decode latch timeout (>10s)")
             return null
         }
         return resultRef.get()
@@ -186,27 +203,43 @@ class SequentialVideoFrameReader(
 
     private fun decodeFrameOnThread(targetUs: Long, clampedSec: Float): Bitmap? {
         if (isReleased) return null
-        if (codec == null && !initCodecOnThread()) {
-            recordHwFailure("codec init failed", forceDisable = true)
-            releaseCodecOnThread()
-            return null
+        if (codec == null && !initCodecOnThread(useSoftware = useSoftwareDecoder)) {
+            if (!useSoftwareDecoder) {
+                useSoftwareDecoder = true
+                consecutiveHwFailures = 0
+                releaseCodecOnThread()
+                if (!initCodecOnThread(useSoftware = true)) {
+                    recordCodecFailure("both HW and SW codec init failed", forceDisable = true)
+                    releaseCodecOnThread()
+                    return null
+                }
+            } else {
+                recordCodecFailure("SW codec init failed", forceDisable = true)
+                releaseCodecOnThread()
+                return null
+            }
         }
 
         val ext = extractor ?: return null
         val dec = codec ?: return null
 
-        // Seek only on first access, backward jump, or forward jump > 1.5s
+        // Seek only on first access (if target > 0), backward jump, or forward jump > 1.5s
         val needSeek = currentFramePtsUs < 0L ||
             targetUs < currentFramePtsUs - 50_000L ||
             (targetUs - currentFramePtsUs) > 1_500_000L
 
         if (needSeek) {
-            runCatching { dec.flush() }.onFailure { err ->
-                recordHwFailure("flush failed: ${err.message}")
-                releaseCodecOnThread()
-                return null
+            // Never call dec.flush() on a freshly started codec (breaks Kirin/OMX.hisi on Android 10)
+            if (codecHasFedData) {
+                runCatching { dec.flush() }.onFailure { err ->
+                    recordCodecFailure("flush failed: ${err.message}")
+                    releaseCodecOnThread()
+                    return null
+                }
             }
-            ext.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            if (codecHasFedData || targetUs > 0L) {
+                ext.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            }
             inputEos = false
             outputEos = false
             currentFramePtsUs = -1L
@@ -226,14 +259,15 @@ class SequentialVideoFrameReader(
 
         while (!isReleased && (currentFramePtsUs < 0L || currentFramePtsUs < stopPtsUs) && !outputEos) {
             if (SystemClock.elapsedRealtime() - decodeStartMs > deadlineMs) {
-                recordHwFailure("decode deadline exceeded (${deadlineMs}ms, needSeek=$needSeek, samples=$samplesFed, outs=$outCount)")
+                recordCodecFailure("decode deadline exceeded (${deadlineMs}ms, needSeek=$needSeek, samples=$samplesFed, outs=$outCount)")
                 releaseCodecOnThread()
                 return null
             }
 
-            // Feed up to 4 queued packets non-blockingly so the decoder stays saturated
+            // Pace input feeding while awaiting the first frame so decoders don't blast straight to EOS
+            val maxFeedsThisIter = if (currentFramePtsUs < 0L && samplesFed >= 8) 1 else 4
             if (!inputEos) {
-                for (feed in 0 until 4) {
+                for (feed in 0 until maxFeedsThisIter) {
                     val inIdx = dec.dequeueInputBuffer(0L)
                     if (inIdx < 0) break
                     val inBuf = dec.getInputBuffer(inIdx)
@@ -244,14 +278,21 @@ class SequentialVideoFrameReader(
                         break
                     } else {
                         val sampleTime = ext.sampleTime
-                        dec.queueInputBuffer(inIdx, 0, sampleSize, sampleTime, 0)
+                        val sampleFlags = if ((ext.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                            MediaCodec.BUFFER_FLAG_KEY_FRAME
+                        } else {
+                            0
+                        }
+                        dec.queueInputBuffer(inIdx, 0, sampleSize, sampleTime, sampleFlags)
+                        codecHasFedData = true
                         samplesFed++
                         ext.advance()
                     }
                 }
             }
 
-            var outIdx = dec.dequeueOutputBuffer(info, 2_000L)
+            val waitUs = if (currentFramePtsUs < 0L && samplesFed >= 12) 10_000L else 2_000L
+            var outIdx = dec.dequeueOutputBuffer(info, waitUs)
             while (!isReleased) {
                 if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     applyColorFormat(dec.outputFormat, rawTrackW, rawTrackH)
@@ -280,7 +321,7 @@ class SequentialVideoFrameReader(
                         val img = runCatching { dec.getOutputImage(outIdx) }.getOrNull()
                         if (img == null) {
                             dec.releaseOutputBuffer(outIdx, false)
-                            recordHwFailure("getOutputImage returned null (size=${info.size}, pts=$ptsUs)")
+                            recordCodecFailure("getOutputImage returned null (size=${info.size}, pts=$ptsUs)")
                             releaseCodecOnThread()
                             return null
                         }
@@ -291,17 +332,19 @@ class SequentialVideoFrameReader(
                         }
                         dec.releaseOutputBuffer(outIdx, false)
                         if (!converted) {
-                            recordHwFailure("YUV image conversion failed")
+                            recordCodecFailure("YUV image conversion failed")
                             releaseCodecOnThread()
                             return null
                         }
                         currentFramePtsUs = ptsUs
                         renderedBmp = storeAndCreateBitmap(argbOut!!, outW, outH, clampedSec)
                         consecutiveHwFailures = 0
-                        if (!loggedHwActive) {
-                            loggedHwActive = true
+                        val sig = "$activeCodecName:${useSoftwareDecoder}"
+                        if (loggedActiveCodec != sig) {
+                            loggedActiveCodec = sig
+                            val mode = if (useSoftwareDecoder) "SW" else "HW"
                             onLog?.invoke(
-                                "SeqDecode YUV active (${videoFile.name}): $activeMime, ${cachedCropW}x${cachedCropH} -> ${outW}x${outH}, rot=$videoRotation, bt709=$isBt709, fullRange=$isFullRange"
+                                "SeqDecode $mode active (${videoFile.name}): $activeCodecName ($activeMime), ${cachedCropW}x${cachedCropH} -> ${outW}x${outH}, rot=$videoRotation, bt709=$isBt709, fullRange=$isFullRange"
                             )
                         }
                         break
@@ -332,7 +375,12 @@ class SequentialVideoFrameReader(
             }
         }
 
-        recordHwFailure("no frame rendered for targetUs=$targetUs (samples=$samplesFed, outs=$outCount, eos=$outputEos, lastFlags=$lastOutFlags, lastSize=$lastOutSize, lastPts=$lastOutPts)")
+        // Empty EOS after feeding the stream means this HW decoder dropped the video (classic Kirin/OMX.hisi issue)
+        val droppedWholeStream = samplesFed > 0 && outputEos && lastOutSize == 0
+        recordCodecFailure(
+            "no frame rendered for targetUs=$targetUs (codec=$activeCodecName, samples=$samplesFed, outs=$outCount, eos=$outputEos, lastFlags=$lastOutFlags, lastSize=$lastOutSize, lastPts=$lastOutPts)",
+            switchToSwImmediately = droppedWholeStream && !useSoftwareDecoder
+        )
         releaseCodecOnThread()
         return null
     }
@@ -524,7 +572,21 @@ class SequentialVideoFrameReader(
         }
     }
 
-    private fun initCodecOnThread(): Boolean {
+    private fun findSoftwareDecoderName(mime: String): String? {
+        val infos = runCatching { MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos }.getOrNull() ?: return null
+        return infos.firstOrNull { info ->
+            if (info.isEncoder) return@firstOrNull false
+            if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) return@firstOrNull false
+            val lower = info.name.lowercase()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                info.isSoftwareOnly
+            } else {
+                lower.startsWith("omx.google.") || lower.startsWith("c2.android.") || lower.contains(".sw.")
+            }
+        }?.name
+    }
+
+    private fun initCodecOnThread(useSoftware: Boolean): Boolean {
         return try {
             val ext = MediaExtractor()
             ext.setDataSource(videoFile.absolutePath)
@@ -566,17 +628,30 @@ class SequentialVideoFrameReader(
             val targetW = ((dispW * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
             val targetH = ((dispH * scale).roundToInt() and 1.inv()).coerceAtLeast(2)
 
+            val dec = if (useSoftware) {
+                val swName = findSoftwareDecoderName(mime)
+                if (swName == null) {
+                    ext.release()
+                    onLog?.invoke("SeqDecode SW decoder unavailable for MIME=$mime (${videoFile.name})")
+                    return false
+                }
+                MediaCodec.createByCodecName(swName)
+            } else {
+                MediaCodec.createDecoderByType(mime)
+            }
+
             extractor = ext
             videoTrackIndex = trackIdx
             activeMime = mime
+            activeCodecName = dec.name
             rawTrackW = rawW
             rawTrackH = rawH
             videoRotation = rot
             outW = targetW
             outH = targetH
+            codecHasFedData = false
             applyColorFormat(trackFormat, rawW, rawH)
 
-            val dec = MediaCodec.createDecoderByType(mime)
             val configured = runCatching {
                 trackFormat.setInteger(
                     MediaFormat.KEY_COLOR_FORMAT,
@@ -599,7 +674,7 @@ class SequentialVideoFrameReader(
             codec = dec
             true
         } catch (err: Throwable) {
-            onLog?.invoke("SeqDecode init error (${videoFile.name}): ${err.message ?: err::class.java.simpleName}")
+            onLog?.invoke("SeqDecode init error (sw=$useSoftware, ${videoFile.name}): ${err.message ?: err::class.java.simpleName}")
             false
         }
     }
@@ -676,6 +751,7 @@ class SequentialVideoFrameReader(
         codec = null
         runCatching { extractor?.release() }
         extractor = null
+        codecHasFedData = false
         currentFramePtsUs = -1L
         inputEos = false
         outputEos = false
@@ -718,5 +794,6 @@ class SequentialVideoFrameReader(
 
     companion object {
         private const val MAX_CONSECUTIVE_HW_FAILURES = 3
+        private const val MAX_CONSECUTIVE_SW_FAILURES = 3
     }
 }
