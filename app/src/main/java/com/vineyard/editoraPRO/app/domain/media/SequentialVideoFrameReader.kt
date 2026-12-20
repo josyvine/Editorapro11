@@ -213,14 +213,20 @@ class SequentialVideoFrameReader(
         }
 
         val toleranceUs = 16_000L
+        val stopPtsUs = max(0L, targetUs - toleranceUs)
         val info = MediaCodec.BufferInfo()
         var renderedBmp: Bitmap? = null
+        var samplesFed = 0
+        var outCount = 0
+        var lastOutFlags = 0
+        var lastOutSize = 0
+        var lastOutPts = -1L
         val decodeStartMs = SystemClock.elapsedRealtime()
         val deadlineMs = if (needSeek) 8000L else 6000L
 
-        while (!isReleased && currentFramePtsUs < targetUs - toleranceUs && !outputEos) {
+        while (!isReleased && (currentFramePtsUs < 0L || currentFramePtsUs < stopPtsUs) && !outputEos) {
             if (SystemClock.elapsedRealtime() - decodeStartMs > deadlineMs) {
-                recordHwFailure("decode deadline exceeded (${deadlineMs}ms, needSeek=$needSeek)")
+                recordHwFailure("decode deadline exceeded (${deadlineMs}ms, needSeek=$needSeek, samples=$samplesFed, outs=$outCount)")
                 releaseCodecOnThread()
                 return null
             }
@@ -239,6 +245,7 @@ class SequentialVideoFrameReader(
                     } else {
                         val sampleTime = ext.sampleTime
                         dec.queueInputBuffer(inIdx, 0, sampleSize, sampleTime, 0)
+                        samplesFed++
                         ext.advance()
                     }
                 }
@@ -253,7 +260,12 @@ class SequentialVideoFrameReader(
                 }
                 if (outIdx < 0) break
 
+                outCount++
                 val ptsUs = info.presentationTimeUs
+                lastOutFlags = info.flags
+                lastOutSize = info.size
+                lastOutPts = ptsUs
+
                 val isCodecConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                 val isEosFlag = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                 if (isEosFlag) {
@@ -263,12 +275,12 @@ class SequentialVideoFrameReader(
                 if (isCodecConfig || info.size == 0 || (isEosFlag && currentFramePtsUs >= 0L)) {
                     dec.releaseOutputBuffer(outIdx, false)
                 } else {
-                    val shouldRender = (ptsUs >= targetUs - toleranceUs) || isEosFlag
+                    val shouldRender = (ptsUs >= stopPtsUs) || isEosFlag
                     if (shouldRender) {
                         val img = runCatching { dec.getOutputImage(outIdx) }.getOrNull()
                         if (img == null) {
                             dec.releaseOutputBuffer(outIdx, false)
-                            recordHwFailure("getOutputImage returned null")
+                            recordHwFailure("getOutputImage returned null (size=${info.size}, pts=$ptsUs)")
                             releaseCodecOnThread()
                             return null
                         }
@@ -302,7 +314,7 @@ class SequentialVideoFrameReader(
                     }
                 }
 
-                if (currentFramePtsUs >= targetUs - toleranceUs || outputEos) break
+                if ((currentFramePtsUs >= 0L && currentFramePtsUs >= stopPtsUs) || outputEos) break
                 outIdx = dec.dequeueOutputBuffer(info, 0L)
             }
         }
@@ -320,7 +332,7 @@ class SequentialVideoFrameReader(
             }
         }
 
-        recordHwFailure("no frame rendered for targetUs=$targetUs")
+        recordHwFailure("no frame rendered for targetUs=$targetUs (samples=$samplesFed, outs=$outCount, eos=$outputEos, lastFlags=$lastOutFlags, lastSize=$lastOutSize, lastPts=$lastOutPts)")
         releaseCodecOnThread()
         return null
     }
