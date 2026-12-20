@@ -1,7 +1,6 @@
 package com.vineyard.editoraPRO.app.domain.engine
 
 import android.graphics.Bitmap
-import android.graphics.Matrix
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
@@ -39,10 +38,19 @@ class GlShaderRunner {
     private var fboW: Int = 0
     private var fboH: Int = 0
     private var fallbackTexId: Int = 0
+    private var maxTexUnits: Int = 8
+
+    // Reusable GPU-side upload flip pipeline (eliminates CPU Bitmap flip & post-readback row loop)
+    private var stagingTexId: Int = 0
+    private var stagingW: Int = 0
+    private var stagingH: Int = 0
+    private var stagingConfig: Bitmap.Config? = null
+    private var uploadFboId: Int = 0
+    private var flipProgramId: Int = 0
+    private var flipAPosLoc: Int = -1
+    private var flipUSrcLoc: Int = -1
 
     private var cachedReadBuf: ByteBuffer? = null
-    private var cachedFlippedBuf: ByteBuffer? = null
-    private val flipYMatrix = Matrix().apply { postScale(1f, -1f) }
 
     private data class ActiveUniform(
         val name: String,
@@ -58,6 +66,12 @@ class GlShaderRunner {
         val uniforms: List<ActiveUniform>
     )
 
+    private data class TexSlot(
+        val texId: Int,
+        var width: Int = 0,
+        var height: Int = 0
+    )
+
     private val programCache = object : LinkedHashMap<String, ProgramEntry>(24, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ProgramEntry>?): Boolean {
             if (size > 24 && eldest != null) {
@@ -68,7 +82,7 @@ class GlShaderRunner {
         }
     }
 
-    private val texturePool = mutableListOf<Int>()
+    private val texturePool = mutableListOf<TexSlot>()
 
     suspend fun runShader(
         key: String,
@@ -84,53 +98,41 @@ class GlShaderRunner {
         ensureFbo(w, h)
 
         val compiled = getOrCompileProgram(fragmentGlsl)
+
+        // Pre-pass: upload & GPU-flip all sampler2D textures into pooled textures before binding main FBO
+        val boundSamplers = mutableListOf<Triple<ActiveUniform, Int, Int>>()
+        var texUnit = 0
+        for (u in compiled.uniforms) {
+            if (u.location < 0 || u.type != GLES30.GL_SAMPLER_2D) continue
+            val bmp = texturesMap[u.baseName]
+                ?: texturesMap[u.name]
+                ?: texturesMap[u.baseName.removePrefix("u_")]
+            val unit = minOf(maxTexUnits - 1, texUnit++)
+            val resolvedTexId = if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
+                uploadAndFlipTextureOnGpu(unit, bmp)
+            } else {
+                fallbackTexId
+            }
+            boundSamplers.add(Triple(u, unit, resolvedTexId))
+        }
+
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboId)
         GLES30.glViewport(0, 0, w, h)
         GLES30.glUseProgram(compiled.programId)
+
+        for ((u, unit, texId) in boundSamplers) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0 + unit)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texId)
+            GLES30.glUniform1i(u.location, unit)
+        }
 
         val mergedUniforms = HashMap<String, Any?>(uniformsMap.size + 1).apply {
             put("u_resolution", listOf(w.toFloat(), h.toFloat()))
             putAll(uniformsMap)
         }
 
-        val maxUnitsArr = IntArray(1)
-        GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_IMAGE_UNITS, maxUnitsArr, 0)
-        val maxUnits = maxUnitsArr[0].coerceAtLeast(8)
-        var texUnit = 0
-
         for (u in compiled.uniforms) {
-            if (u.location < 0) continue
-
-            if (u.type == GLES30.GL_SAMPLER_2D) {
-                val bmp = texturesMap[u.baseName]
-                    ?: texturesMap[u.name]
-                    ?: texturesMap[u.baseName.removePrefix("u_")]
-                val unit = minOf(maxUnits - 1, texUnit++)
-                GLES30.glActiveTexture(GLES30.GL_TEXTURE0 + unit)
-                if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
-                    while (texturePool.size <= unit) {
-                        val ids = IntArray(1)
-                        GLES30.glGenTextures(1, ids, 0)
-                        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, ids[0])
-                        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-                        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-                        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-                        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-                        texturePool.add(ids[0])
-                    }
-                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texturePool[unit])
-                    val flippedBmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, flipYMatrix, false)
-                    GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, flippedBmp, 0)
-                    if (flippedBmp !== bmp) {
-                        flippedBmp.recycle()
-                    }
-                } else {
-                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, fallbackTexId)
-                }
-                GLES30.glUniform1i(u.location, unit)
-                continue
-            }
-
+            if (u.location < 0 || u.type == GLES30.GL_SAMPLER_2D) continue
             val value = mergedUniforms[u.baseName] ?: mergedUniforms[u.name] ?: continue
             bindUniformValue(u, value)
         }
@@ -151,26 +153,70 @@ class GlShaderRunner {
             ?: ByteBuffer.allocateDirect(bufferSize).order(ByteOrder.nativeOrder()).also { cachedReadBuf = it }
         readBuf.clear()
 
+        // Vertex shader outputs flipped v_uv.y, so readPixels rows are already upright top-to-bottom
         GLES30.glReadPixels(0, 0, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, readBuf)
-
-        val rowStride = w * 4
-        val flippedBuf = cachedFlippedBuf?.takeIf { it.capacity() >= bufferSize }
-            ?: ByteBuffer.allocateDirect(bufferSize).order(ByteOrder.nativeOrder()).also { cachedFlippedBuf = it }
-        flippedBuf.clear()
-
-        for (row in 0 until h) {
-            val srcOffset = (h - 1 - row) * rowStride
-            readBuf.position(srcOffset)
-            readBuf.limit(srcOffset + rowStride)
-            flippedBuf.put(readBuf)
-        }
-        flippedBuf.rewind()
+        readBuf.rewind()
 
         val rawBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        rawBitmap.copyPixelsFromBuffer(flippedBuf)
+        rawBitmap.copyPixelsFromBuffer(readBuf)
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         rawBitmap
+    }
+
+    private fun ensureTextureSlot(unit: Int): TexSlot {
+        while (texturePool.size <= unit) {
+            val ids = IntArray(1)
+            GLES30.glGenTextures(1, ids, 0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, ids[0])
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+            texturePool.add(TexSlot(ids[0]))
+        }
+        return texturePool[unit]
+    }
+
+    private fun uploadAndFlipTextureOnGpu(unit: Int, bmp: Bitmap): Int {
+        val bw = bmp.width
+        val bh = bmp.height
+        val slot = ensureTextureSlot(unit)
+
+        // Upload raw bitmap into reusable staging texture (texSubImage2D avoids GPU reallocation)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, stagingTexId)
+        if (stagingW == bw && stagingH == bh && stagingConfig == bmp.config) {
+            GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, bmp)
+        } else {
+            GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
+            stagingW = bw
+            stagingH = bh
+            stagingConfig = bmp.config
+        }
+
+        // Ensure pooled destination texture storage matches bitmap dimensions
+        if (slot.width != bw || slot.height != bh) {
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, slot.texId)
+            GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, bw, bh, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+            slot.width = bw
+            slot.height = bh
+        }
+
+        // Blit staging -> pooled texture flipped vertically on GPU so t=1 is TOP, t=0 is BOTTOM (exact WebGL2 match)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, uploadFboId)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, slot.texId, 0)
+        GLES30.glViewport(0, 0, bw, bh)
+        GLES30.glDisable(GLES30.GL_BLEND)
+        GLES30.glUseProgram(flipProgramId)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, stagingTexId)
+        GLES30.glUniform1i(flipUSrcLoc, 0)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, quadVbo)
+        GLES30.glEnableVertexAttribArray(flipAPosLoc)
+        GLES30.glVertexAttribPointer(flipAPosLoc, 2, GLES30.GL_FLOAT, false, 0, 0)
+        GLES30.glDrawArrays(GLES30.GL_TRIANGLE_STRIP, 0, 4)
+
+        return slot.texId
     }
 
     private fun ensureEglContext() {
@@ -212,6 +258,11 @@ class GlShaderRunner {
         eglSurface = EGL14.eglCreatePbufferSurface(eglDisplay, config, pbufAttribs, 0)
         EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
 
+        GLES30.glPixelStorei(GLES30.GL_PACK_ALIGNMENT, 1)
+        val maxUnitsArr = IntArray(1)
+        GLES30.glGetIntegerv(GLES30.GL_MAX_TEXTURE_IMAGE_UNITS, maxUnitsArr, 0)
+        maxTexUnits = maxUnitsArr[0].coerceAtLeast(8)
+
         val vboIds = IntArray(1)
         GLES30.glGenBuffers(1, vboIds, 0)
         quadVbo = vboIds[0]
@@ -233,6 +284,44 @@ class GlShaderRunner {
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         val zeroPx = ByteBuffer.allocateDirect(4).apply { put(byteArrayOf(0, 0, 0, 0)); position(0) }
         GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, 1, 1, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, zeroPx)
+
+        val stageTex = IntArray(1)
+        GLES30.glGenTextures(1, stageTex, 0)
+        stagingTexId = stageTex[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, stagingTexId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+
+        val upFbo = IntArray(1)
+        GLES30.glGenFramebuffers(1, upFbo, 0)
+        uploadFboId = upFbo[0]
+
+        val fvs = compileShader(
+            GLES30.GL_VERTEX_SHADER,
+            "attribute vec2 a_pos;\nvarying vec2 v_uv;\nvoid main(){\n  v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);\n  gl_Position = vec4(a_pos, 0.0, 1.0);\n}"
+        )
+        val ffs = compileShader(
+            GLES30.GL_FRAGMENT_SHADER,
+            "precision mediump float;\nvarying vec2 v_uv;\nuniform sampler2D u_src;\nvoid main(){\n  gl_FragColor = texture2D(u_src, v_uv);\n}"
+        )
+        flipProgramId = GLES30.glCreateProgram()
+        GLES30.glAttachShader(flipProgramId, fvs)
+        GLES30.glAttachShader(flipProgramId, ffs)
+        GLES30.glLinkProgram(flipProgramId)
+        GLES30.glDeleteShader(fvs)
+        GLES30.glDeleteShader(ffs)
+        val linkStatus = IntArray(1)
+        GLES30.glGetProgramiv(flipProgramId, GLES30.GL_LINK_STATUS, linkStatus, 0)
+        if (linkStatus[0] == 0) {
+            val info = GLES30.glGetProgramInfoLog(flipProgramId)
+            GLES30.glDeleteProgram(flipProgramId)
+            flipProgramId = 0
+            throw IllegalStateException("GLSL flip blit link error: $info")
+        }
+        flipAPosLoc = GLES30.glGetAttribLocation(flipProgramId, "a_pos")
+        flipUSrcLoc = GLES30.glGetUniformLocation(flipProgramId, "u_src")
     }
 
     private fun ensureFbo(w: Int, h: Int) {
@@ -273,10 +362,11 @@ class GlShaderRunner {
             }
         }
 
+        // Flip v_uv.y in vertex shader so glReadPixels outputs upright Bitmap rows directly (no CPU row flip loop)
         val vertSrc = if (isEs300) {
-            "#version 300 es\nin vec2 a_pos;\nout vec2 v_uv;\nvoid main(){\n  v_uv = a_pos * 0.5 + 0.5;\n  gl_Position = vec4(a_pos, 0.0, 1.0);\n}"
+            "#version 300 es\nin vec2 a_pos;\nout vec2 v_uv;\nvoid main(){\n  v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);\n  gl_Position = vec4(a_pos, 0.0, 1.0);\n}"
         } else {
-            "attribute vec2 a_pos;\nvarying vec2 v_uv;\nvoid main(){\n  v_uv = a_pos * 0.5 + 0.5;\n  gl_Position = vec4(a_pos, 0.0, 1.0);\n}"
+            "attribute vec2 a_pos;\nvarying vec2 v_uv;\nvoid main(){\n  v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);\n  gl_Position = vec4(a_pos, 0.0, 1.0);\n}"
         }
 
         val cacheKey = "${if (isEs300) "300" else "100"}:$fragSrc"
@@ -443,12 +533,21 @@ class GlShaderRunner {
         glExecutor.execute {
             programCache.values.forEach { GLES30.glDeleteProgram(it.programId) }
             programCache.clear()
+            if (flipProgramId != 0) GLES30.glDeleteProgram(flipProgramId)
+            flipProgramId = 0
             if (texturePool.isNotEmpty()) {
-                GLES30.glDeleteTextures(texturePool.size, texturePool.toIntArray(), 0)
+                GLES30.glDeleteTextures(texturePool.size, texturePool.map { it.texId }.toIntArray(), 0)
                 texturePool.clear()
             }
+            if (stagingTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(stagingTexId), 0)
+            stagingTexId = 0
+            stagingW = 0
+            stagingH = 0
+            stagingConfig = null
             if (fboTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(fboTexId), 0)
             if (fallbackTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(fallbackTexId), 0)
+            if (uploadFboId != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(uploadFboId), 0)
+            uploadFboId = 0
             if (fboId != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(fboId), 0)
             if (quadVbo != 0) GLES30.glDeleteBuffers(1, intArrayOf(quadVbo), 0)
             if (eglDisplay !== EGL14.EGL_NO_DISPLAY) {
@@ -461,7 +560,6 @@ class GlShaderRunner {
             eglContext = EGL14.EGL_NO_CONTEXT
             eglSurface = EGL14.EGL_NO_SURFACE
             cachedReadBuf = null
-            cachedFlippedBuf = null
         }
         glExecutor.shutdown()
     }
